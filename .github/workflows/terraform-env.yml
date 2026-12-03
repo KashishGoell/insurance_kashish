@@ -64,7 +64,7 @@ jobs:
         with:
           role-to-assume: ${{ vars[inputs.apply_role_var] }}
           aws-region: ap-south-1
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: tfplan-${{ inputs.environment }}
           path: infra/terraform/envs/${{ inputs.environment }}
