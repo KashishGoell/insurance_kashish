@@ -1,0 +1,8 @@
+clusterName: {{ .Values.clusterName }}
+region: {{ .Values.region }}
+vpcId: {{ .Values.vpcId }}
+serviceAccount:
+  name: aws-load-balancer-controller   # Pod Identity association: kube-system/aws-load-balancer-controller
+# The ALB, listeners, WAF association and target group are owned by Terraform; the controller only
+# registers Envoy pod IPs through the TargetGroupBinding in manifests/gateway.yaml.
+enableServiceMutatorWebhook: false

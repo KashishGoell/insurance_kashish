@@ -1,0 +1,37 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: insurance-config
+data:
+  AUTH_URL: http://auth-service:8000
+  POLICY_URL: http://policy-service:8000
+  QUOTE_URL: http://quote-service:8000
+  CLAIMS_URL: http://claims-service:8000
+  PAYMENT_URL: http://payment-service:8000
+  CORS_ORIGINS: https://insurance.example.com
+  AGENT_MODE: auto
+  AGENT_MODEL: claude-opus-5-5
+  AGENT_EFFORT: medium
+# ---------------------------------------------------------------------------
+# Secret `insurance-secrets` is NOT committed. Provide it via External Secrets Operator:
+#
+# apiVersion: external-secrets.io/v1beta1
+# kind: ExternalSecret
+# metadata: { name: insurance-secrets, namespace: insurance }
+# spec:
+#   refreshInterval: 1h
+#   secretStoreRef: { name: platform-secret-store, kind: ClusterSecretStore }
+#   target: { name: insurance-secrets }
+#   data:
+#     - { secretKey: JWT_SECRET,          remoteRef: { key: insurance/jwt-secret } }
+#     - { secretKey: ANTHROPIC_API_KEY,   remoteRef: { key: insurance/anthropic-api-key } }
+#     - { secretKey: ADMIN_PASSWORD,      remoteRef: { key: insurance/admin-password } }
+#     - { secretKey: AUTH_DATABASE_URL,   remoteRef: { key: insurance/db/auth } }
+#     - { secretKey: POLICY_DATABASE_URL, remoteRef: { key: insurance/db/policy } }
+#     - { secretKey: QUOTE_DATABASE_URL,  remoteRef: { key: insurance/db/quote } }
+#     - { secretKey: CLAIMS_DATABASE_URL, remoteRef: { key: insurance/db/claims } }
+#     - { secretKey: PAYMENT_DATABASE_URL, remoteRef: { key: insurance/db/payment } }
+#     - { secretKey: AGENT_DATABASE_URL,  remoteRef: { key: insurance/db/agent } }
+#
+# Quick manual alternative (non-prod):
+#   kubectl -n insurance create secret generic insurance-secrets --from-literal=JWT_SECRET=... --from-literal=ANTHROPIC_API_KEY=...

@@ -1,0 +1,138 @@
+{{- if .Values.networkPolicy.enabled }}
+{{- $np := .Values.networkPolicy }}
+{{- $g := .Values.global }}
+{{- $port := int .Values.containerPort }}
+# Default deny for this workload, then explicit allows.
+# Istio ambient notes: mesh traffic arrives on HBONE port 15008, and kubelet probes are SNAT'ed
+# from 169.254.7.127 by the ambient CNI — both must be allowed or the pod is unreachable/unready.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "svc.fullname" . }}
+  labels:
+    {{- include "svc.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "svc.selectorLabels" . | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - ipBlock: { cidr: 169.254.7.127/32 }
+      ports:
+        - { protocol: TCP, port: {{ $port }} }
+    {{- if $np.allowGatewayIngress }}
+    - from:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: {{ $g.gateway.namespace }} }
+      ports:
+        - { protocol: TCP, port: {{ $port }} }
+        - { protocol: TCP, port: 15008 }
+    {{- end }}
+    {{- if $np.ingressFrom }}
+    - from:
+        {{- range $np.ingressFrom }}
+        - podSelector:
+            matchLabels: { app.kubernetes.io/name: {{ . }} }
+        {{- end }}
+      ports:
+        - { protocol: TCP, port: {{ $port }} }
+        - { protocol: TCP, port: 15008 }
+    {{- end }}
+    # Prometheus scrape of /metrics from the (ambient-enrolled) observability namespace.
+    - from:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: observability }
+      ports:
+        - { protocol: TCP, port: {{ $port }} }
+        - { protocol: TCP, port: 15008 }
+  egress:
+    # DNS
+    - to:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: kube-system }
+          podSelector:
+            matchLabels: { k8s-app: kube-dns }
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+    # EKS Pod Identity agent (AWS credentials for the AWS SDK).
+    - to:
+        - ipBlock: { cidr: 169.254.170.23/32 }
+      ports:
+        - { protocol: TCP, port: 80 }
+    {{- if .Values.otel.enabled }}
+    # OTLP to the ADOT collector.
+    - to:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: observability }
+      ports:
+        - { protocol: TCP, port: 4317 }
+        - { protocol: TCP, port: 15008 }
+    {{- end }}
+    {{- if $np.egressTo }}
+    - to:
+        {{- range $np.egressTo }}
+        - podSelector:
+            matchLabels: { app.kubernetes.io/name: {{ . }} }
+        {{- end }}
+      ports:
+        - { protocol: TCP, port: 8000 }
+        - { protocol: TCP, port: 15008 }
+    {{- end }}
+    {{- $awsPorts := list }}
+    {{- if $np.aws.postgres }}{{ $awsPorts = append $awsPorts $g.ports.postgres }}{{ end }}
+    {{- if $np.aws.redis }}{{ $awsPorts = append $awsPorts $g.ports.redis }}{{ end }}
+    {{- if $np.aws.kafka }}{{ $awsPorts = append $awsPorts $g.ports.kafkaIam }}{{ end }}
+    {{- if $np.aws.vpcEndpoints }}{{ $awsPorts = append $awsPorts $g.ports.https }}{{ end }}
+    {{- if $awsPorts }}
+    # AWS data plane in the VPC: RDS Proxy, ElastiCache, MSK, OpenSearch, interface VPC endpoints.
+    - to:
+        - ipBlock: { cidr: {{ $g.vpcCidr }} }
+      ports:
+        {{- range $awsPorts }}
+        - { protocol: TCP, port: {{ . }} }
+        {{- end }}
+    {{- end }}
+    {{- if $np.internetEgress443 }}
+    # External providers via NAT (PSP, SMS/WhatsApp, KYC). Private ranges and IMDS stay blocked.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16]
+      ports:
+        - { protocol: TCP, port: 443 }
+    {{- end }}
+{{- if .Values.migrations.enabled }}
+---
+# Migration job pods: no ingress; egress to DNS, Pod Identity and Postgres only.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "svc.fullname" . }}-migrate
+  labels:
+    {{- include "svc.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "svc.fullname" . }}-migrate
+  policyTypes: [Ingress, Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: kube-system }
+          podSelector:
+            matchLabels: { k8s-app: kube-dns }
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+    - to:
+        - ipBlock: { cidr: 169.254.170.23/32 }
+      ports:
+        - { protocol: TCP, port: 80 }
+    - to:
+        - ipBlock: { cidr: {{ $g.vpcCidr }} }
+      ports:
+        - { protocol: TCP, port: {{ $g.ports.postgres }} }
+{{- end }}
+{{- end }}

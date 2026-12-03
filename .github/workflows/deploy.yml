@@ -1,0 +1,52 @@
+# LEGACY - kustomize deploy of deploy/k8s with images from GHCR and a kubeconfig secret.
+# Superseded on AWS by build-push.yml -> deploy-eks.yml (Helm chart deploy/helm/insureco, ECR, OIDC, no static
+# credentials). Kept for non-AWS clusters; it no longer triggers on tags, to avoid deploying twice.
+name: deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: "Image tag (commit SHA) to deploy; defaults to the ref's SHA"
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: production          # configure required reviewers in repo settings
+      url: https://insurance.example.com
+    env:
+      REGISTRY: ghcr.io/${{ github.repository_owner }}
+      TAG: ${{ inputs.sha || github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-kubectl@v4
+      - name: Kubeconfig
+        run: |
+          mkdir -p ~/.kube
+          echo "${{ secrets.KUBE_CONFIG }}" | base64 -d > ~/.kube/config
+          chmod 600 ~/.kube/config
+      - name: Pin images
+        working-directory: deploy/k8s
+        run: |
+          sed -i "s|newName: REGISTRY/|newName: $REGISTRY/|; s|newTag: TAG|newTag: \"$TAG\"|" kustomization.yaml
+          grep -A1 newName kustomization.yaml
+      - name: Apply
+        run: kubectl apply -k deploy/k8s
+      - name: Rollout status
+        run: |
+          for d in auth-service policy-service quote-service claims-service payment-service agent-service frontend gateway; do
+            kubectl -n insurance rollout status deployment/$d --timeout=180s
+          done
+      - name: Smoke test
+        run: |
+          kubectl -n insurance run smoke-$RANDOM --rm -i --restart=Never --image=curlimages/curl:8.11.0 -- \
+            sh -c 'for p in auth policy quote claims payment agent; do curl -fsS http://$p-service:8000/health || exit 1; done'

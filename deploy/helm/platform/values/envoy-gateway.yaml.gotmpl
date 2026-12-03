@@ -1,0 +1,13 @@
+config:
+  envoyGateway:
+    gateway:
+      controllerName: gateway.envoyproxy.io/gatewayclass-controller
+    provider:
+      type: Kubernetes
+    # Global rate limiting backed by ElastiCache (D7). VERIFY at install: TLS to ElastiCache
+    # (in-transit encryption is on) must be supported by the pinned Envoy Gateway version.
+    rateLimit:
+      backend:
+        type: Redis
+        redis:
+          url: {{ .Values.rateLimitRedisUrl }}

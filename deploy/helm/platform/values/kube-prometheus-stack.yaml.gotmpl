@@ -1,0 +1,22 @@
+# Metrics go to Amazon Managed Prometheus; dashboards live in Amazon Managed Grafana; alerting via AMP alert manager.
+grafana: { enabled: false }
+alertmanager: { enabled: false }
+prometheus:
+  serviceAccount:
+    name: amp-ingest                     # Pod Identity association: observability/amp-ingest (aps:RemoteWrite)
+  prometheusSpec:
+    replicas: 2
+    retention: 6h
+    # Pick up PodMonitors/ServiceMonitors from any namespace, not only Helm-labelled ones.
+    podMonitorSelectorNilUsesHelmValues: false
+    serviceMonitorSelectorNilUsesHelmValues: false
+    remoteWrite:
+      - url: {{ .Values.ampRemoteWriteUrl }}
+        sigv4:
+          region: {{ .Values.region }}
+        queueConfig:
+          maxSamplesPerSend: 1000
+          capacity: 2500
+    externalLabels:
+      cluster: {{ .Values.clusterName }}
+      environment: {{ .Values.environment }}

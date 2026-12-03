@@ -1,0 +1,13 @@
+admissionController:
+  replicas: 3
+  container:
+    extraArgs:
+      # Pull ECR signatures with the controller's IAM role (Pod Identity: kyverno/kyverno-admission-controller).
+      registryCredentialHelpers: amazon
+backgroundController: { replicas: 2 }
+cleanupController: { replicas: 2 }
+reportsController: { replicas: 2 }
+features:
+  policyExceptions:
+    enabled: true
+    namespace: kyverno

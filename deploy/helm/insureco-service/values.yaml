@@ -1,0 +1,185 @@
+# Defaults for one InsureCo microservice. The umbrella chart (deploy/helm/insureco) overrides these per service.
+
+# -- Shared values, normally set once in the umbrella chart (`global:`).
+global:
+  environment: dev
+  awsRegion: ap-south-1
+  # ECR registry of the `shared` account, e.g. 111111111111.dkr.ecr.ap-south-1.amazonaws.com
+  image:
+    registry: ""
+    repositoryPrefix: insureco
+    tag: ""                      # git SHA, set by the deploy workflow
+  # VPC CIDR: target of egress rules for RDS Proxy, ElastiCache, MSK, OpenSearch and interface VPC endpoints.
+  vpcCidr: 10.0.0.0/16
+  ports:
+    postgres: 5432
+    redis: 6379
+    kafkaIam: 9098               # MSK IAM auth over TLS
+    https: 443
+  gateway:
+    name: insureco-gateway
+    namespace: gateway
+    sectionName: https
+    hostnames: []
+  cognito:
+    issuer: ""                   # https://cognito-idp.<region>.amazonaws.com/<userPoolId>
+    # Validate Cognito JWTs at the gateway (SecurityPolicy). Keep false until identity-service issues Cognito
+    # tokens (roadmap phase 1): today's services use their own HS256 tokens, which the gateway would reject.
+    enforceAtGateway: false
+  otel:
+    endpoint: http://adot-collector.observability:4317
+  # Secrets Manager keys are <secretPrefix>/<externalSecret.data[].remoteKey>
+  secretPrefix: insureco/dev
+  # Environment-wide ConfigMap (Kafka, Redis, OpenSearch, buckets, Cognito) created by the umbrella chart.
+  sharedConfigMap: ""
+  secretStore:
+    name: aws-secrets-manager
+    kind: ClusterSecretStore
+  mesh:
+    # Namespaces whose workloads are mesh-enrolled and allowed to reach us when listed in `ingressFrom`.
+    appNamespace: insureco
+
+# -- Logical name (used for resource names, labels, OTEL service name). Defaults to the chart alias.
+nameOverride: ""
+fullnameOverride: ""
+# backend | worker
+component: backend
+
+image:
+  # Repository name under <registry>/<repositoryPrefix>/ ; defaults to the fullname.
+  name: ""
+  tag: ""                        # overrides global.image.tag
+  pullPolicy: IfNotPresent
+
+replicaCount: 2
+revisionHistoryLimit: 5
+containerPort: 8000
+service:
+  port: 8000
+
+command: []
+args: []
+
+serviceAccount:
+  create: true
+  # EKS Pod Identity associations (Terraform) bind IAM roles to <namespace>/<name>. Defaults to the fullname.
+  name: ""
+  annotations: {}
+
+podAnnotations: {}
+podLabels: {}
+
+# Plain, non-secret environment (rendered into a ConfigMap and loaded with envFrom).
+config: {}
+
+# Extra env entries (full EnvVar objects).
+extraEnv: []
+
+# Secrets synced from AWS Secrets Manager by External Secrets Operator into Secret <fullname>-secrets,
+# loaded with envFrom. Each item: { secretKey: ENV_NAME, remoteKey: db/policy-service, property: optional } (prefixed with global.secretPrefix)
+externalSecret:
+  enabled: false
+  refreshInterval: 1h
+  data: []
+
+resources:
+  requests: { cpu: 100m, memory: 192Mi }
+  limits: { cpu: "1", memory: 512Mi }
+
+probes:
+  path: /health
+  readiness: { initialDelaySeconds: 5, periodSeconds: 10, timeoutSeconds: 3, failureThreshold: 3 }
+  liveness: { initialDelaySeconds: 15, periodSeconds: 20, timeoutSeconds: 3, failureThreshold: 3 }
+  startup: { periodSeconds: 5, failureThreshold: 24 }
+
+tmpSizeLimit: 256Mi
+
+terminationGracePeriodSeconds: 30
+
+# Spread replicas across AZs (hard) and nodes (soft).
+topologySpread:
+  enabled: true
+  zoneWhenUnsatisfiable: DoNotSchedule
+  nodeWhenUnsatisfiable: ScheduleAnyway
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+autoscaling:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 6
+  targetCPUUtilizationPercentage: 70
+
+pdb:
+  enabled: true
+  minAvailable: 1
+
+# Kafka-lag based scaling for consumers (KEDA). Mutually exclusive with `autoscaling`.
+keda:
+  enabled: false
+  minReplicaCount: 2
+  maxReplicaCount: 10
+  pollingInterval: 15
+  cooldownPeriod: 120
+  kafka:
+    bootstrapServers: ""         # MSK IAM bootstrap brokers (port 9098)
+    consumerGroup: ""
+    topic: ""
+    lagThreshold: "50"
+
+otel:
+  enabled: true
+
+# Envoy Gateway routing. Paths are prefixes on the shared Gateway.
+httpRoute:
+  enabled: false
+  # Require a valid Cognito JWT at the gateway for these prefixes (SecurityPolicy).
+  protectedPathPrefixes: []
+  # Routed without JWT at the gateway (the service still enforces its own auth). Exact-ish prefixes.
+  publicPathPrefixes: []
+  # Expose GET /api/health/<fullname> -> /health for deploy smoke tests.
+  exposeHealth: true
+  timeout: 30s
+  # JWT claims copied to upstream headers (services still verify the token themselves).
+  claimToHeaders:
+    - { claim: sub, header: x-user-sub }
+    - { claim: "cognito:groups", header: x-user-groups }
+
+# Default-deny NetworkPolicy plus explicit allows.
+networkPolicy:
+  enabled: true
+  allowGatewayIngress: false
+  # Peers (app.kubernetes.io/name) in the app namespace allowed to call us.
+  ingressFrom: []
+  # Peers (app.kubernetes.io/name) in the app namespace we may call on service.port.
+  egressTo: []
+  # AWS data plane inside the VPC (RDS Proxy, ElastiCache, MSK, OpenSearch, interface VPC endpoints).
+  aws:
+    postgres: true
+    kafka: true
+    redis: false
+    vpcEndpoints: true           # TCP 443 to the VPC CIDR (S3/Textract/Bedrock/STS/KMS/Secrets/OpenSearch)
+  # TCP 443 to the internet via NAT (external providers: PSP, SMS/WhatsApp, KYC). Off by default.
+  internetEgress443: false
+
+# Istio ambient (ztunnel, L4) identity-based allow list. When enabled, only listed identities may connect.
+authorizationPolicy:
+  enabled: true
+  allowGateway: true
+  # Service accounts (in global.mesh.appNamespace) allowed to call us; usually the same peers as ingressFrom.
+  allowServiceAccounts: []
+  # Extra principals, e.g. cluster.local/ns/insureco-jobs/sa/outbox-relay
+  extraPrincipals: []
+
+# Alembic migrations. Runs as a Helm hook: post-install (first install, Secret exists only after install)
+# and pre-upgrade (every later upgrade, before new pods roll).
+migrations:
+  enabled: false
+  command: ["alembic", "upgrade", "head"]
+  backoffLimit: 2
+  activeDeadlineSeconds: 600
+  resources:
+    requests: { cpu: 100m, memory: 192Mi }
+    limits: { cpu: 500m, memory: 512Mi }

@@ -1,0 +1,11 @@
+apiVersion: v2
+name: insureco-service
+description: >-
+  Reusable application chart for one InsureCo FastAPI microservice on EKS
+  (Deployment, Service, ServiceAccount for Pod Identity, HPA/KEDA, PDB, NetworkPolicy,
+  Istio ambient AuthorizationPolicy, ExternalSecret, Envoy Gateway HTTPRoute + JWT SecurityPolicy,
+  Alembic migration hook). Consumed once per service by the `insureco` umbrella chart.
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+kubeVersion: ">=1.30.0-0"

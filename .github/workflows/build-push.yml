@@ -1,0 +1,174 @@
+name: build-push
+
+# Builds every service image after CI passes on main (and on release tags), scans it, pushes it to ECR in the
+# `shared` account with an immutable tag = git SHA, signs it with cosign (keyless, GitHub OIDC) and attaches an
+# SBOM attestation. Then deploys: main -> dev -> staging; tag v* -> prod (approval via GitHub environment).
+#
+# Repository variables: AWS_REGION (ap-south-1), AWS_BUILD_ROLE_ARN (shared account, ECR push), ECR_REGISTRY.
+
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+    branches: [main]
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-push-${{ github.event.workflow_run.head_sha || github.sha }}
+  cancel-in-progress: false
+
+env:
+  SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+  AWS_REGION: ${{ vars.AWS_REGION || 'ap-south-1' }}
+
+jobs:
+  images:
+    # Only build when CI succeeded (workflow_run) or for tags / manual runs.
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write          # OIDC to AWS and to Sigstore (keyless signing)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Image names follow the target catalogue (docs/aws/00-decisions.md); packages are renamed later.
+          - { image: identity-service, dockerfile: services/auth_service/Dockerfile }
+          - { image: policy-service, dockerfile: services/policy_service/Dockerfile }
+          - { image: underwriting-service, dockerfile: services/quote_service/Dockerfile }
+          - { image: claims-service, dockerfile: services/claims_service/Dockerfile }
+          - { image: payment-service, dockerfile: services/payment_service/Dockerfile }
+          - { image: agent-service, dockerfile: services/agent_service/Dockerfile }
+          # Add when the packages exist: document-service, notification-service, knowledge-service, bff-service
+    env:
+      REPO: ${{ vars.ECR_REGISTRY }}/insureco/${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.SHA }}" }
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_BUILD_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Does this SHA already exist? (ECR tags are immutable)
+        id: exists
+        run: |
+          if aws ecr describe-images --repository-name "insureco/${{ matrix.image }}" \
+               --image-ids imageTag="$SHA" >/dev/null 2>&1; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "found=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: docker/setup-qemu-action@v3
+        if: steps.exists.outputs.found == 'false'
+      - uses: docker/setup-buildx-action@v3
+        if: steps.exists.outputs.found == 'false'
+
+      - name: Build (amd64, local) for scanning
+        if: steps.exists.outputs.found == 'false'
+        uses: docker/build-push-action@v6
+        with:
+          context: services
+          file: ${{ matrix.dockerfile }}
+          platforms: linux/amd64
+          load: true
+          tags: ${{ env.REPO }}:${{ env.SHA }}
+          cache-from: type=gha,scope=${{ matrix.image }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image }}
+
+      - name: Trivy — fail on CRITICAL
+        if: steps.exists.outputs.found == 'false'
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ env.REPO }}:${{ env.SHA }}
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+          format: table
+
+      - name: Build and push (arm64 + amd64)
+        if: steps.exists.outputs.found == 'false'
+        id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: services
+          file: ${{ matrix.dockerfile }}
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: mode=max
+          tags: ${{ env.REPO }}:${{ env.SHA }}
+          labels: |
+            org.opencontainers.image.revision=${{ env.SHA }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          cache-from: type=gha,scope=${{ matrix.image }}
+
+      - name: Resolve digest
+        id: digest
+        run: |
+          d=$(aws ecr describe-images --repository-name "insureco/${{ matrix.image }}" \
+                --image-ids imageTag="$SHA" --query 'imageDetails[0].imageDigest' --output text)
+          echo "digest=$d" >> "$GITHUB_OUTPUT"
+
+      - uses: sigstore/cosign-installer@v3
+        if: steps.exists.outputs.found == 'false'
+
+      - name: SBOM (SPDX)
+        if: steps.exists.outputs.found == 'false'
+        uses: anchore/sbom-action@v0
+        with:
+          image: ${{ env.REPO }}@${{ steps.digest.outputs.digest }}
+          format: spdx-json
+          output-file: sbom-${{ matrix.image }}.spdx.json
+          upload-artifact: true
+
+      - name: Sign + attest SBOM (keyless)
+        if: steps.exists.outputs.found == 'false'
+        run: |
+          cosign sign --yes "$REPO@${{ steps.digest.outputs.digest }}"
+          cosign attest --yes --type spdxjson --predicate "sbom-${{ matrix.image }}.spdx.json" \
+            "$REPO@${{ steps.digest.outputs.digest }}"
+
+      - name: Add release tag (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          manifest=$(aws ecr batch-get-image --repository-name "insureco/${{ matrix.image }}" \
+                       --image-ids imageTag="$SHA" --query 'images[0].imageManifest' --output text)
+          aws ecr put-image --repository-name "insureco/${{ matrix.image }}" \
+            --image-tag "${GITHUB_REF_NAME}" --image-manifest "$manifest" \
+            || echo "::notice::tag ${GITHUB_REF_NAME} already present"
+
+  deploy-dev:
+    needs: images
+    if: github.event_name == 'workflow_run' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+    permissions: { contents: read, id-token: write }
+    uses: ./.github/workflows/deploy-eks.yml
+    with:
+      environment: dev
+      image_tag: ${{ github.event.workflow_run.head_sha || github.sha }}
+
+  deploy-staging:
+    needs: deploy-dev
+    permissions: { contents: read, id-token: write }
+    uses: ./.github/workflows/deploy-eks.yml
+    with:
+      environment: staging
+      image_tag: ${{ github.event.workflow_run.head_sha || github.sha }}
+
+  deploy-prod:
+    needs: images
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions: { contents: read, id-token: write }
+    uses: ./.github/workflows/deploy-eks.yml
+    with:
+      environment: prod          # GitHub environment `prod` has required reviewers
+      image_tag: ${{ github.sha }}

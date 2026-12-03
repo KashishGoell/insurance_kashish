@@ -1,0 +1,163 @@
+# In-cluster API gateway (Envoy Gateway).
+# CloudFront -> WAF -> ALB (all Terraform) -> TLS re-encrypt -> Envoy :443 -> services (mesh mTLS).
+# envsubst vars: APP_HOSTNAME, ALB_TARGET_GROUP_ARN, ALB_SECURITY_GROUP_ID, PCA_ARN
+apiVersion: awspca.cert-manager.io/v1beta1
+kind: AWSPCAClusterIssuer
+metadata:
+  name: insureco-private-ca
+spec:
+  arn: ${PCA_ARN}
+  region: ap-south-1
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: insureco-gateway-tls
+  namespace: gateway
+spec:
+  secretName: insureco-gateway-tls
+  dnsNames: ["${APP_HOSTNAME}"]
+  duration: 2160h
+  renewBefore: 360h
+  privateKey: { algorithm: ECDSA, size: 256 }
+  issuerRef:
+    group: awspca.cert-manager.io
+    kind: AWSPCAClusterIssuer
+    name: insureco-private-ca
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: insureco-proxy
+  namespace: gateway
+spec:
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyDeployment:
+        replicas: 3
+      envoyService:
+        type: ClusterIP
+        # Stable name for the TargetGroupBinding below. VERIFY this field exists on the pinned EG version;
+        # otherwise look up the generated Service name after install.
+        name: insureco-gateway-envoy
+      envoyHpa:
+        minReplicas: 3
+        maxReplicas: 12
+        metrics:
+          - type: Resource
+            resource: { name: cpu, target: { type: Utilization, averageUtilization: 60 } }
+  telemetry:
+    accessLog:
+      settings:
+        - format: { type: JSON }
+          sinks: [{ type: File, file: { path: /dev/stdout } }]
+    tracing:
+      samplingRate: 10
+      provider:
+        type: OpenTelemetry
+        host: adot-collector.observability.svc.cluster.local
+        port: 4317
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: insureco
+spec:
+  controllerName: gateway.envoyproxy.io/gatewayclass-controller
+  parametersRef:
+    group: gateway.envoyproxy.io
+    kind: EnvoyProxy
+    name: insureco-proxy
+    namespace: gateway
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: insureco-gateway
+  namespace: gateway
+spec:
+  gatewayClassName: insureco
+  listeners:
+    - name: https
+      protocol: HTTPS
+      port: 443
+      hostname: "${APP_HOSTNAME}"
+      tls:
+        mode: Terminate
+        certificateRefs: [{ kind: Secret, name: insureco-gateway-tls }]
+      allowedRoutes:
+        namespaces:
+          from: Selector
+          selector:
+            matchLabels: { insureco.io/gateway-access: "true" }
+---
+# Client IP from X-Forwarded-For (CloudFront + ALB = 2 trusted hops); TLS 1.2+; reject underscore headers.
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: ClientTrafficPolicy
+metadata:
+  name: insureco-client
+  namespace: gateway
+spec:
+  targetRefs:
+    - { group: gateway.networking.k8s.io, kind: Gateway, name: insureco-gateway }
+  clientIPDetection:
+    xForwardedFor: { numTrustedHops: 2 }
+  tls:
+    minVersion: "1.2"
+  headers:
+    withUnderscoresAction: RejectRequest
+  connection:
+    bufferLimit: 1Mi
+---
+# Global rate limits (Redis-backed). WAF applies coarser per-IP limits at the edge first.
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: insureco-ratelimit
+  namespace: gateway
+spec:
+  targetRefs:
+    - { group: gateway.networking.k8s.io, kind: Gateway, name: insureco-gateway }
+  rateLimit:
+    type: Global
+    global:
+      rules:
+        - clientSelectors:
+            - sourceCIDR: { type: Distinct, value: 0.0.0.0/0 }
+          limit: { requests: 600, unit: Minute }        # per client IP
+        - clientSelectors:
+            - headers: [{ type: Distinct, name: x-user-sub }]
+          limit: { requests: 300, unit: Minute }        # per authenticated user (header set from the JWT)
+---
+# Tighter limit on the AI agent (cost + abuse). Policies must live in the route's namespace.
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: agent-ratelimit
+  namespace: insureco
+spec:
+  targetRefs:
+    - { group: gateway.networking.k8s.io, kind: HTTPRoute, name: agent-service }
+  rateLimit:
+    type: Global
+    global:
+      rules:
+        - clientSelectors:
+            - headers: [{ type: Distinct, name: x-user-sub }]
+          limit: { requests: 20, unit: Minute }
+---
+# The ALB target group (Terraform) points at Envoy pod IPs.
+apiVersion: elbv2.k8s.aws/v1beta1
+kind: TargetGroupBinding
+metadata:
+  name: insureco-gateway
+  namespace: gateway
+spec:
+  serviceRef: { name: insureco-gateway-envoy, port: 443 }
+  targetGroupARN: ${ALB_TARGET_GROUP_ARN}
+  targetType: ip
+  networking:
+    ingress:
+      - from: [{ securityGroup: { groupID: "${ALB_SECURITY_GROUP_ID}" } }]
+        ports: [{ protocol: TCP }]

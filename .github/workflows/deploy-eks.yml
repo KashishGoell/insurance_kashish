@@ -1,0 +1,160 @@
+name: deploy-eks
+
+# Deploys the `insureco` umbrella chart to one environment's EKS cluster, then the SPA to S3/CloudFront.
+# Called by build-push.yml (main -> dev -> staging, tag v* -> prod) or run by hand (deploy / rollback).
+#
+# Per-GitHub-environment (dev / staging / prod) variables:
+#   AWS_DEPLOY_ROLE_ARN   role in that env's account, trusted for this repo + environment via OIDC
+#   EKS_CLUSTER_NAME      insureco-<env>
+#   ECR_REGISTRY          <shared-account>.dkr.ecr.ap-south-1.amazonaws.com
+#   APP_HOSTNAME          dev.insureco.example.com | staging... | insureco.example.com
+#   FRONTEND_BUCKET, CLOUDFRONT_DISTRIBUTION_ID
+# `prod` must have required reviewers; staging/prod should restrict deployment branches/tags.
+
+on:
+  workflow_call:
+    inputs:
+      environment: { type: string, required: true }
+      image_tag: { type: string, required: true }
+  workflow_dispatch:
+    inputs:
+      environment:
+        type: choice
+        options: [dev, staging, prod]
+        required: true
+      action:
+        type: choice
+        options: [deploy, rollback]
+        default: deploy
+      image_tag:
+        description: "Git SHA image tag to deploy (deploy only)"
+        required: false
+      revision:
+        description: "Helm revision to roll back to (rollback only; empty = previous)"
+        required: false
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: deploy-${{ inputs.environment }}
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ap-south-1
+  RELEASE: insureco
+  NAMESPACE: insureco
+  CHART: deploy/helm/insureco
+
+jobs:
+  deploy:
+    if: inputs.action != 'rollback'
+    runs-on: ubuntu-latest
+    environment:
+      name: ${{ inputs.environment }}
+      url: https://${{ vars.APP_HOSTNAME }}
+    steps:
+      - name: Validate inputs
+        env:
+          TAG: ${{ inputs.image_tag }}
+        run: |
+          [[ "$TAG" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::image_tag must be a full git SHA"; exit 1; }
+
+      - uses: actions/checkout@v4
+        with: { ref: "${{ inputs.image_tag }}" }
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - uses: azure/setup-helm@v4
+
+      - name: Kubeconfig
+        run: aws eks update-kubeconfig --name "${{ vars.EKS_CLUSTER_NAME }}" --region "$AWS_REGION"
+
+      - name: Render (dry run)
+        run: |
+          helm dependency update "$CHART"
+          helm template "$RELEASE" "$CHART" -n "$NAMESPACE" \
+            -f "$CHART/values.yaml" -f "$CHART/values-${{ inputs.environment }}.yaml" \
+            --set global.image.registry="${{ vars.ECR_REGISTRY }}" \
+            --set global.image.tag="${{ inputs.image_tag }}" > /tmp/rendered.yaml
+          echo "Rendered $(grep -c '^kind:' /tmp/rendered.yaml) objects"
+
+      - name: Helm upgrade (atomic — failed rollout rolls back automatically)
+        run: |
+          helm upgrade --install "$RELEASE" "$CHART" -n "$NAMESPACE" \
+            -f "$CHART/values.yaml" -f "$CHART/values-${{ inputs.environment }}.yaml" \
+            --set global.image.registry="${{ vars.ECR_REGISTRY }}" \
+            --set global.image.tag="${{ inputs.image_tag }}" \
+            --atomic --wait --wait-for-jobs --timeout 15m --history-max 20
+
+      - name: Smoke test through CloudFront -> WAF -> ALB -> Envoy
+        run: |
+          svcs=$(kubectl -n "$NAMESPACE" get deploy -l app.kubernetes.io/part-of=insureco,app.kubernetes.io/component=backend \
+                   -o jsonpath='{.items[*].metadata.name}')
+          fail=0
+          for s in $svcs; do
+            ok=0
+            for i in 1 2 3 4 5 6; do
+              if curl -fsS --max-time 5 "https://${{ vars.APP_HOSTNAME }}/api/health/$s" >/dev/null; then ok=1; break; fi
+              sleep 10
+            done
+            if [ $ok = 1 ]; then echo "ok   $s"; else echo "FAIL $s"; fail=1; fi
+          done
+          exit $fail
+
+      - name: Roll back on smoke-test failure
+        if: failure()
+        run: |
+          helm history "$RELEASE" -n "$NAMESPACE" --max 5 || true
+          if helm status "$RELEASE" -n "$NAMESPACE" >/dev/null 2>&1; then
+            helm rollback "$RELEASE" 0 -n "$NAMESPACE" --wait --timeout 10m || true
+          fi
+
+  frontend:
+    needs: deploy
+    runs-on: ubuntu-latest
+    environment:
+      name: ${{ inputs.environment }}
+    defaults: { run: { working-directory: frontend } }
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: "${{ inputs.image_tag }}" }
+      - uses: actions/setup-node@v4
+        with: { node-version: "22", cache: npm, cache-dependency-path: frontend/package-lock.json }
+      - run: npm ci
+      - run: npm run build
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Upload SPA (hashed assets immutable, index.html no-cache)
+        run: |
+          aws s3 sync dist "s3://${{ vars.FRONTEND_BUCKET }}" --delete --exclude index.html \
+            --cache-control "public,max-age=31536000,immutable"
+          aws s3 cp dist/index.html "s3://${{ vars.FRONTEND_BUCKET }}/index.html" --cache-control "no-cache"
+          aws cloudfront create-invalidation --distribution-id "${{ vars.CLOUDFRONT_DISTRIBUTION_ID }}" --paths /index.html
+
+  rollback:
+    if: inputs.action == 'rollback'
+    runs-on: ubuntu-latest
+    environment:
+      name: ${{ inputs.environment }}
+    steps:
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - uses: azure/setup-helm@v4
+      - run: aws eks update-kubeconfig --name "${{ vars.EKS_CLUSTER_NAME }}" --region "$AWS_REGION"
+      - name: Helm rollback
+        env:
+          REVISION: ${{ inputs.revision }}
+        run: |
+          helm history "$RELEASE" -n "$NAMESPACE" --max 10
+          [[ -z "$REVISION" || "$REVISION" =~ ^[0-9]+$ ]] || { echo "::error::revision must be a number"; exit 1; }
+          helm rollback "$RELEASE" ${REVISION:-0} -n "$NAMESPACE" --wait --timeout 10m
+          helm history "$RELEASE" -n "$NAMESPACE" --max 3

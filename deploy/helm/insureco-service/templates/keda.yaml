@@ -1,0 +1,42 @@
+{{- if .Values.keda.enabled }}
+{{- if .Values.autoscaling.enabled }}
+{{- fail (printf "%s: enable either autoscaling (HPA) or keda, not both" (include "svc.fullname" .)) }}
+{{- end }}
+# KEDA authenticates to MSK with the pod's own IAM role (EKS Pod Identity).
+apiVersion: keda.sh/v1alpha1
+kind: TriggerAuthentication
+metadata:
+  name: {{ include "svc.fullname" . }}-msk
+  labels:
+    {{- include "svc.labels" . | nindent 4 }}
+spec:
+  podIdentity:
+    provider: aws
+    identityOwner: workload
+---
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: {{ include "svc.fullname" . }}
+  labels:
+    {{- include "svc.labels" . | nindent 4 }}
+spec:
+  scaleTargetRef:
+    name: {{ include "svc.fullname" . }}
+  minReplicaCount: {{ .Values.keda.minReplicaCount }}
+  maxReplicaCount: {{ .Values.keda.maxReplicaCount }}
+  pollingInterval: {{ .Values.keda.pollingInterval }}
+  cooldownPeriod: {{ .Values.keda.cooldownPeriod }}
+  triggers:
+    - type: kafka
+      authenticationRef:
+        name: {{ include "svc.fullname" . }}-msk
+      metadata:
+        bootstrapServers: {{ required "keda.kafka.bootstrapServers is required" .Values.keda.kafka.bootstrapServers | quote }}
+        consumerGroup: {{ required "keda.kafka.consumerGroup is required" .Values.keda.kafka.consumerGroup | quote }}
+        topic: {{ required "keda.kafka.topic is required" .Values.keda.kafka.topic | quote }}
+        lagThreshold: {{ .Values.keda.kafka.lagThreshold | quote }}
+        sasl: aws_msk_iam
+        tls: enable
+        awsRegion: {{ .Values.global.awsRegion | quote }}
+{{- end }}

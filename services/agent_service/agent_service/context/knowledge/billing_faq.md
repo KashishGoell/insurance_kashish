@@ -1,0 +1,6 @@
+- Each accepted quote produces an invoice for the full term premium, due 14 days after issue.
+- Invoices are paid by card on the Billing page. The assistant never collects card numbers in chat.
+- Paying the first invoice activates the policy immediately.
+- Invoice statuses: open, paid, void. Only open invoices can be paid.
+- A declined card leaves the invoice open; the customer can retry with another card.
+- Claim payouts are recorded by the billing service once a claim is approved.

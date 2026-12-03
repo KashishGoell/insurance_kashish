@@ -1,0 +1,114 @@
+{{- if .Values.httpRoute.enabled }}
+{{- $hr := .Values.httpRoute }}
+{{- $g := .Values.global.gateway }}
+{{- $name := include "svc.fullname" . }}
+{{- $claimHeaders := list }}
+{{- range $hr.claimToHeaders }}{{ $claimHeaders = append $claimHeaders .header }}{{ end }}
+{{- if $hr.protectedPathPrefixes }}
+# Authenticated API routes. With global.cognito.enforceAtGateway a JWT SecurityPolicy guards them at the gateway.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "svc.labels" . | nindent 4 }}
+spec:
+  parentRefs:
+    - name: {{ $g.name }}
+      namespace: {{ $g.namespace }}
+      sectionName: {{ $g.sectionName }}
+  {{- with $g.hostnames }}
+  hostnames:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  rules:
+    {{- range $hr.protectedPathPrefixes }}
+    - matches:
+        - path: { type: PathPrefix, value: {{ . | quote }} }
+      {{- if not $.Values.global.cognito.enforceAtGateway }}
+      # No JWT filter in front of this route yet: strip identity headers a client could forge.
+      filters:
+        - type: RequestHeaderModifier
+          requestHeaderModifier:
+            remove: {{ $claimHeaders | toJson }}
+      {{- end }}
+      backendRefs:
+        - name: {{ $name }}
+          port: {{ $.Values.service.port }}
+      timeouts:
+        request: {{ $hr.timeout }}
+    {{- end }}
+{{- if $.Values.global.cognito.enforceAtGateway }}
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: SecurityPolicy
+metadata:
+  name: {{ $name }}-jwt
+  labels:
+    {{- include "svc.labels" . | nindent 4 }}
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: {{ $name }}
+  jwt:
+    providers:
+      - name: cognito
+        issuer: {{ required "global.cognito.issuer is required when httpRoute has protected paths" $.Values.global.cognito.issuer | quote }}
+        remoteJWKS:
+          uri: {{ printf "%s/.well-known/jwks.json" $.Values.global.cognito.issuer | quote }}
+        # Cognito access tokens carry client_id, not aud, so no audiences check here;
+        # services re-verify signature, expiry, token_use=access and client_id.
+        claimToHeaders:
+          {{- toYaml $hr.claimToHeaders | nindent 10 }}
+{{- end }}
+{{- end }}
+{{- if or $hr.publicPathPrefixes $hr.exposeHealth }}
+---
+# Routes without gateway JWT enforcement (public catalogue, PSP webhooks, health). Identity headers
+# that a client might forge are stripped; services keep enforcing their own auth.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: {{ $name }}-public
+  labels:
+    {{- include "svc.labels" . | nindent 4 }}
+spec:
+  parentRefs:
+    - name: {{ $g.name }}
+      namespace: {{ $g.namespace }}
+      sectionName: {{ $g.sectionName }}
+  {{- with $g.hostnames }}
+  hostnames:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  rules:
+    {{- range $hr.publicPathPrefixes }}
+    - matches:
+        - path: { type: PathPrefix, value: {{ . | quote }} }
+      filters:
+        - type: RequestHeaderModifier
+          requestHeaderModifier:
+            remove: {{ $claimHeaders | toJson }}
+      backendRefs:
+        - name: {{ $name }}
+          port: {{ $.Values.service.port }}
+      timeouts:
+        request: {{ $hr.timeout }}
+    {{- end }}
+    {{- if $hr.exposeHealth }}
+    - matches:
+        - path: { type: Exact, value: {{ printf "/api/health/%s" $name | quote }} }
+          method: GET
+      filters:
+        - type: URLRewrite
+          urlRewrite:
+            path: { type: ReplaceFullPath, replaceFullPath: {{ .Values.probes.path | quote }} }
+      backendRefs:
+        - name: {{ $name }}
+          port: {{ .Values.service.port }}
+      timeouts:
+        request: 5s
+    {{- end }}
+{{- end }}
+{{- end }}

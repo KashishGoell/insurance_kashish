@@ -1,0 +1,11 @@
+# staging cluster facts — fill from `terraform output` in infra/terraform/envs/staging (placeholders are not real IDs).
+environment: staging
+region: ap-south-1
+clusterName: insureco-staging
+vpcId: vpc-REPLACE
+vpcCidr: 10.30.0.0/16
+karpenterNodeRole: insureco-staging-karpenter-node          # TF: karpenter_node_role_name
+karpenterInterruptionQueue: insureco-staging-karpenter       # TF: karpenter_interruption_queue_name
+ampRemoteWriteUrl: https://aps-workspaces.ap-south-1.amazonaws.com/workspaces/ws-REPLACE/api/v1/remote_write
+rateLimitRedisUrl: clustercfg.insureco-staging.example.aps1.cache.amazonaws.com:6379
+logGroupPrefix: /insureco/staging

@@ -1,0 +1,15 @@
+# Snyk (https://snyk.io) policy file.
+# Ignores require a reason AND an expiry <= 90 days. Review at every release.
+# Template:
+#   SNYK-PYTHON-EXAMPLE-123456:
+#     - '*':
+#         reason: Not reachable - we never call the vulnerable function; tracked in SEC-42
+#         expires: 2027-03-01T00:00:00.000Z
+version: v1.25.0
+ignore: {}
+patch: {}
+exclude:
+  global:
+    - "**/tests/**"
+    - "**/node_modules/**"
+    - ".venv/**"

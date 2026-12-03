@@ -1,0 +1,2 @@
+# Inherits the canonical project config.
+extend = "../../ruff.toml"

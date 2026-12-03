@@ -1,0 +1,75 @@
+name: terraform-env
+
+# Reusable: plan one environment, then apply exactly that saved plan behind the `infra-<env>` GitHub
+# environment (required reviewers on staging/prod). Called by infra.yml.
+
+on:
+  workflow_call:
+    inputs:
+      environment: { type: string, required: true }
+      plan_role_var: { type: string, required: true }
+      apply_role_var: { type: string, required: true }
+      tf_version: { type: string, required: true }
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      changes: ${{ steps.plan.outputs.changes }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with: { terraform_version: "${{ inputs.tf_version }}", terraform_wrapper: false }
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars[inputs.plan_role_var] }}
+          aws-region: ap-south-1
+      - name: Plan
+        id: plan
+        working-directory: infra/terraform/envs/${{ inputs.environment }}
+        run: |
+          terraform init -input=false
+          set +e
+          terraform plan -input=false -no-color -detailed-exitcode -out=tfplan
+          code=$?
+          set -e
+          [ $code -eq 1 ] && exit 1
+          echo "changes=$([ $code -eq 2 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          terraform show -no-color tfplan >> "$GITHUB_STEP_SUMMARY"
+      # The plan file can contain sensitive values: short retention, never attached to PRs.
+      - uses: actions/upload-artifact@v4
+        if: steps.plan.outputs.changes == 'true'
+        with:
+          name: tfplan-${{ inputs.environment }}
+          path: infra/terraform/envs/${{ inputs.environment }}/tfplan
+          retention-days: 1
+
+  apply:
+    needs: plan
+    if: needs.plan.outputs.changes == 'true'
+    runs-on: ubuntu-latest
+    environment: infra-${{ inputs.environment }}
+    concurrency:
+      group: terraform-apply-${{ inputs.environment }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with: { terraform_version: "${{ inputs.tf_version }}", terraform_wrapper: false }
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars[inputs.apply_role_var] }}
+          aws-region: ap-south-1
+      - uses: actions/download-artifact@v4
+        with:
+          name: tfplan-${{ inputs.environment }}
+          path: infra/terraform/envs/${{ inputs.environment }}
+      - name: Apply the reviewed plan
+        working-directory: infra/terraform/envs/${{ inputs.environment }}
+        run: |
+          terraform init -input=false
+          terraform apply -input=false -auto-approve tfplan

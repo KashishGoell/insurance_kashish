@@ -1,0 +1,49 @@
+# dev — small and cheap. Placeholders marked TF: come from `terraform output` in infra/terraform/envs/dev.
+global:
+  environment: dev
+  vpcCidr: 10.20.0.0/16                       # TF: vpc_cidr
+  secretPrefix: insureco/dev
+  gateway:
+    hostnames: [dev.insureco.example.com]
+  cognito:
+    issuer: https://cognito-idp.ap-south-1.amazonaws.com/ap-south-1_DEVPOOLID   # TF: cognito_issuer
+
+platformConfig:
+  KAFKA_BOOTSTRAP_SERVERS: b-1.insureco-dev.example.c1.kafka.ap-south-1.amazonaws.com:9098   # TF: msk_bootstrap_brokers_iam
+  REDIS_HOST: clustercfg.insureco-dev.example.aps1.cache.amazonaws.com                       # TF: redis_configuration_endpoint
+  COGNITO_ISSUER: https://cognito-idp.ap-south-1.amazonaws.com/ap-south-1_DEVPOOLID
+  COGNITO_USER_POOL_ID: ap-south-1_DEVPOOLID
+  CORS_ORIGINS: https://dev.insureco.example.com
+  LOG_LEVEL: DEBUG
+
+x-dev-small: &small
+  replicaCount: 1
+  pdb: { enabled: false }
+  topologySpread: { zoneWhenUnsatisfiable: ScheduleAnyway }
+  resources:
+    requests: { cpu: 50m, memory: 128Mi }
+    limits: { cpu: 500m, memory: 512Mi }
+
+identity-service:     { <<: *small }
+policy-service:       { <<: *small }
+underwriting-service: { <<: *small, autoscaling: { enabled: false } }
+claims-service:       { <<: *small }
+payment-service:      { <<: *small }
+agent-service:
+  <<: *small
+  autoscaling: { enabled: false }
+  config:
+    AGENT_EFFORT: low                          # cheaper dev runs
+
+# New services stay disabled (base values.yaml) until their images exist.
+# Enable with `--set document-service.enabled=true` or by adding `enabled: true` below.
+document-service:     { <<: *small }
+notification-service:
+  <<: *small
+  keda:
+    minReplicaCount: 1
+    maxReplicaCount: 2
+    kafka:
+      bootstrapServers: b-1.insureco-dev.example.c1.kafka.ap-south-1.amazonaws.com:9098
+knowledge-service:    { <<: *small, autoscaling: { enabled: false } }
+bff-service:          { <<: *small }

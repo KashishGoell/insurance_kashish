@@ -1,0 +1,9 @@
+InsureCo {{ .Values.global.environment }} deployed to namespace {{ .Release.Namespace }} (image tag {{ .Values.global.image.tag }}).
+
+Smoke test through the gateway:
+{{- range $svc := list "identity-service" "policy-service" "underwriting-service" "claims-service" "payment-service" "document-service" "notification-service" "knowledge-service" "agent-service" "bff-service" }}
+{{- $v := index $.Values $svc }}
+{{- if $v.enabled }}
+  curl -fsS https://{{ first (default (list "<host>") $.Values.global.gateway.hostnames) }}/api/health/{{ $svc }}
+{{- end }}
+{{- end }}

@@ -1,0 +1,22 @@
+line-length = 120
+target-version = "py312"
+extend-exclude = [".venv", "frontend", "node_modules"]
+
+[lint]
+select = ["E", "F", "I", "B", "UP", "S"]
+ignore = [
+  "B008",   # FastAPI Depends() in defaults is idiomatic
+  "S105",   # dev-default secrets are env-overridable (Snyk Code + review cover real leaks)
+  "S106",
+  "S311",   # random for non-crypto purposes
+]
+
+[lint.per-file-ignores]
+"**/tests/**" = ["S101", "S105", "S106", "E402", "E501"]
+"**/context/prompts.py" = ["E501"]  # prompt prose reads better unwrapped
+"**/evals/**" = ["S101"]
+"**/conftest.py" = ["E402"]
+".claude/hooks/*" = ["S603", "S607"]
+
+[lint.isort]
+known-first-party = ["insurance_common"]

@@ -1,0 +1,170 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHON_VERSION: "3.13"
+  NODE_VERSION: "22"
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "${{ env.PYTHON_VERSION }}" }
+      - run: pip install ruff
+      - run: ruff check services
+
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Only packages that exist today. Add document_service, notification_service, knowledge_service and
+        # bff_service here (and in build-push.yml) when they are scaffolded (docs/aws/08-roadmap.md).
+        service: [auth_service, policy_service, quote_service, claims_service, payment_service, agent_service]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "${{ env.PYTHON_VERSION }}", cache: pip }
+      - name: Install
+        run: |
+          pip install ./services/common pytest
+          pip install -r services/${{ matrix.service }}/requirements.txt
+      - name: Test
+        working-directory: services/${{ matrix.service }}
+        run: python -m pytest
+
+  agent-evals:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "${{ env.PYTHON_VERSION }}", cache: pip }
+      - run: |
+          pip install ./services/common
+          pip install -r services/agent_service/requirements.txt
+      - name: Offline evals (mock/scripted LLM, no API key)
+        working-directory: services/agent_service
+        env: { AGENT_MODE: mock }
+        run: python -m agent_service.evals.run_offline
+
+  frontend:
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: frontend } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: "${{ env.NODE_VERSION }}", cache: npm, cache-dependency-path: frontend/package-lock.json }
+      - run: npm ci
+      - run: npx tsc --noEmit
+      - run: npm run build
+
+  security:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    env:
+      SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Skip notice
+        if: env.SNYK_TOKEN == ''
+        run: echo "::warning::SNYK_TOKEN not configured - Snyk scans skipped"
+      - uses: actions/setup-python@v5
+        if: env.SNYK_TOKEN != ''
+        with: { python-version: "${{ env.PYTHON_VERSION }}" }
+      - uses: actions/setup-node@v4
+        if: env.SNYK_TOKEN != ''
+        with: { node-version: "${{ env.NODE_VERSION }}" }
+      - uses: snyk/actions/setup@master
+        if: env.SNYK_TOKEN != ''
+      - name: Install deps for resolution
+        if: env.SNYK_TOKEN != ''
+        run: |
+          pip install ./services/common
+          for s in auth policy quote claims payment agent; do pip install -r services/${s}_service/requirements.txt; done
+          (cd frontend && npm ci --ignore-scripts)
+      - name: Snyk Open Source (Python services)
+        if: env.SNYK_TOKEN != ''
+        run: |
+          pip freeze --exclude-editable | grep -v '^insurance-common' > /tmp/requirements-all.txt
+          snyk test --file=/tmp/requirements-all.txt --package-manager=pip --command=python \
+            --severity-threshold=high --project-name=insurance-python --sarif-file-output=snyk-python.sarif
+      - name: Snyk Open Source (frontend)
+        if: env.SNYK_TOKEN != '' && always()
+        run: snyk test --file=frontend/package.json --severity-threshold=high --sarif-file-output=snyk-frontend.sarif
+      - name: Snyk Code (SAST)
+        if: env.SNYK_TOKEN != '' && always()
+        run: snyk code test --severity-threshold=high --sarif-file-output=snyk-code.sarif
+      - name: Snyk IaC
+        if: env.SNYK_TOKEN != '' && always()
+        run: snyk iac test deploy/k8s docker-compose.yml --severity-threshold=high --sarif-file-output=snyk-iac.sarif
+      - name: Upload SARIF
+        if: env.SNYK_TOKEN != '' && always()
+        uses: github/codeql-action/upload-sarif@v3
+        with: { sarif_file: ".", category: snyk }
+
+  docker:
+    needs: [lint, test, agent-evals, frontend]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: auth-service, context: services, dockerfile: services/auth_service/Dockerfile }
+          - { name: policy-service, context: services, dockerfile: services/policy_service/Dockerfile }
+          - { name: quote-service, context: services, dockerfile: services/quote_service/Dockerfile }
+          - { name: claims-service, context: services, dockerfile: services/claims_service/Dockerfile }
+          - { name: payment-service, context: services, dockerfile: services/payment_service/Dockerfile }
+          - { name: agent-service, context: services, dockerfile: services/agent_service/Dockerfile }
+          - { name: frontend, context: frontend, dockerfile: frontend/Dockerfile }
+    env:
+      SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+      IMAGE: ghcr.io/${{ github.repository_owner }}/insurance-${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.dockerfile }}
+          load: true
+          tags: ${{ env.IMAGE }}:${{ github.sha }}
+          cache-from: type=gha,scope=${{ matrix.name }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.name }}
+      - uses: snyk/actions/setup@master
+        if: env.SNYK_TOKEN != ''
+      - name: Snyk Container
+        if: env.SNYK_TOKEN != ''
+        run: |
+          snyk container test ${{ env.IMAGE }}:${{ github.sha }} --file=${{ matrix.dockerfile }} \
+            --severity-threshold=high --fail-on=upgradable --sarif-file-output=snyk-container.sarif
+      - name: Upload container SARIF
+        if: env.SNYK_TOKEN != '' && always()
+        uses: github/codeql-action/upload-sarif@v3
+        with: { sarif_file: snyk-container.sarif, category: "snyk-container-${{ matrix.name }}" }
+      # Legacy GHCR push for the kustomize deploy (deploy.yml). AWS images are built, scanned, signed and pushed
+      # to ECR by build-push.yml after this workflow succeeds on main.
+      - name: Push to GHCR
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker push ${{ env.IMAGE }}:${{ github.sha }}

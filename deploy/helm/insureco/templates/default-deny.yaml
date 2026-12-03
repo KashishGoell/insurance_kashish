@@ -1,0 +1,13 @@
+{{- if .Values.namespaceDefaultDeny }}
+# Catch-all: any pod in the namespace without its own NetworkPolicy gets no traffic at all.
+# Each service chart adds its own allow rules (NetworkPolicies are additive).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+  labels:
+    app.kubernetes.io/part-of: insureco
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+{{- end }}

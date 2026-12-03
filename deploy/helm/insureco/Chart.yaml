@@ -1,0 +1,21 @@
+apiVersion: v2
+name: insureco
+description: >-
+  Umbrella chart for the InsureCo platform on EKS. One alias of the shared `insureco-service` chart per
+  microservice (docs/aws/00-decisions.md service catalogue), plus namespace-wide defaults.
+  The SPA is served from S3 + CloudFront, not from the cluster.
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+kubeVersion: ">=1.30.0-0"
+dependencies:
+  - { name: insureco-service, version: 0.1.0, repository: "file://../insureco-service", alias: identity-service,     condition: identity-service.enabled }
+  - { name: insureco-service, version: 0.1.0, repository: "file://../insureco-service", alias: policy-service,       condition: policy-service.enabled }
+  - { name: insureco-service, version: 0.1.0, repository: "file://../insureco-service", alias: underwriting-service, condition: underwriting-service.enabled }
+  - { name: insureco-service, version: 0.1.0, repository: "file://../insureco-service", alias: claims-service,       condition: claims-service.enabled }
+  - { name: insureco-service, version: 0.1.0, repository: "file://../insureco-service", alias: payment-service,      condition: payment-service.enabled }
+  - { name: insureco-service, version: 0.1.0, repository: "file://../insureco-service", alias: document-service,     condition: document-service.enabled }
+  - { name: insureco-service, version: 0.1.0, repository: "file://../insureco-service", alias: notification-service, condition: notification-service.enabled }
+  - { name: insureco-service, version: 0.1.0, repository: "file://../insureco-service", alias: knowledge-service,    condition: knowledge-service.enabled }
+  - { name: insureco-service, version: 0.1.0, repository: "file://../insureco-service", alias: agent-service,        condition: agent-service.enabled }
+  - { name: insureco-service, version: 0.1.0, repository: "file://../insureco-service", alias: bff-service,          condition: bff-service.enabled }

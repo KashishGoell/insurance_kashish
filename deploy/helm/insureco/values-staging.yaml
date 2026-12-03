@@ -1,0 +1,23 @@
+# staging — prod-like topology (multi-AZ, 2 replicas from base values) at smaller sizes.
+# TF: values from infra/terraform/envs/staging outputs.
+global:
+  environment: staging
+  vpcCidr: 10.30.0.0/16
+  secretPrefix: insureco/staging
+  gateway:
+    hostnames: [staging.insureco.example.com]
+  cognito:
+    issuer: https://cognito-idp.ap-south-1.amazonaws.com/ap-south-1_STGPOOLID
+
+platformConfig:
+  KAFKA_BOOTSTRAP_SERVERS: b-1.insureco-staging.example.c1.kafka.ap-south-1.amazonaws.com:9098
+  REDIS_HOST: clustercfg.insureco-staging.example.aps1.cache.amazonaws.com
+  COGNITO_ISSUER: https://cognito-idp.ap-south-1.amazonaws.com/ap-south-1_STGPOOLID
+  COGNITO_USER_POOL_ID: ap-south-1_STGPOOLID
+  CORS_ORIGINS: https://staging.insureco.example.com
+
+# New services stay disabled (base values.yaml) until their images exist.
+notification-service:
+  keda:
+    kafka:
+      bootstrapServers: b-1.insureco-staging.example.c1.kafka.ap-south-1.amazonaws.com:9098

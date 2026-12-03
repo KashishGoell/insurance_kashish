@@ -1,0 +1,11 @@
+serviceAccount:
+  name: fluent-bit                       # Pod Identity association: observability/fluent-bit (logs:PutLogEvents)
+cloudWatchLogs:
+  enabled: true
+  region: {{ .Values.region }}
+  logGroupName: {{ .Values.logGroupPrefix }}/application
+  logRetentionDays: 30                   # long-term retention is in the S3 log archive (security account)
+  autoCreateGroup: false                 # log groups + KMS keys are created by Terraform
+firehose: { enabled: false }
+kinesis: { enabled: false }
+elasticsearch: { enabled: false }

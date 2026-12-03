@@ -1,0 +1,110 @@
+# Admission policies. envsubst vars: ECR_REGISTRY, GITHUB_REPOSITORY (owner/repo)
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: verify-insureco-image-signatures
+  annotations:
+    policies.kyverno.io/description: >-
+      Only images built and cosign-signed (keyless, GitHub OIDC) by this repo's build-push workflow may run.
+spec:
+  validationFailureAction: Enforce
+  webhookTimeoutSeconds: 30
+  background: false
+  rules:
+    - name: cosign-keyless-github-oidc
+      match:
+        any:
+          - resources:
+              kinds: [Pod]
+              namespaces: [insureco, insureco-jobs]
+      verifyImages:
+        - imageReferences: ["${ECR_REGISTRY}/insureco/*"]
+          mutateDigest: true
+          verifyDigest: true
+          required: true
+          attestors:
+            - entries:
+                - keyless:
+                    issuer: https://token.actions.githubusercontent.com
+                    subjectRegExp: "^https://github.com/${GITHUB_REPOSITORY}/.github/workflows/build-push.yml@refs/(heads/main|tags/v.*)$"
+                    rekor: { url: https://rekor.sigstore.dev }
+    - name: only-insureco-ecr
+      match:
+        any:
+          - resources:
+              kinds: [Pod]
+              namespaces: [insureco, insureco-jobs]
+      validate:
+        message: Images in application namespaces must come from the InsureCo ECR registry.
+        pattern:
+          spec:
+            containers:
+              - image: "${ECR_REGISTRY}/insureco/*"
+---
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: disallow-privileged
+spec:
+  validationFailureAction: Enforce
+  background: true
+  rules:
+    - name: no-privileged-or-escalation
+      match:
+        any: [{ resources: { kinds: [Pod] } }]
+      exclude:
+        # Node-level agents that legitimately need privileges (CNI, ztunnel, log shipping).
+        any: [{ resources: { namespaces: [kube-system, istio-system, karpenter, observability] } }]
+      validate:
+        message: Privileged containers and privilege escalation are not allowed.
+        pattern:
+          spec:
+            =(initContainers):
+              - =(securityContext):
+                  =(privileged): "false"
+                  =(allowPrivilegeEscalation): "false"
+            containers:
+              - =(securityContext):
+                  =(privileged): "false"
+                  allowPrivilegeEscalation: "false"
+---
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: require-requests-limits
+spec:
+  validationFailureAction: Enforce
+  background: true
+  rules:
+    - name: cpu-memory
+      match:
+        any: [{ resources: { kinds: [Pod], namespaces: [insureco, insureco-jobs, gateway] } }]
+      validate:
+        message: CPU/memory requests and a memory limit are required.
+        pattern:
+          spec:
+            containers:
+              - resources:
+                  requests: { cpu: "?*", memory: "?*" }
+                  limits: { memory: "?*" }
+---
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: require-run-as-nonroot
+spec:
+  validationFailureAction: Enforce
+  background: true
+  rules:
+    - name: non-root-readonly
+      match:
+        any: [{ resources: { kinds: [Pod], namespaces: [insureco, insureco-jobs] } }]
+      validate:
+        message: Pods must run as non-root with a read-only root filesystem.
+        pattern:
+          spec:
+            securityContext:
+              runAsNonRoot: true
+            containers:
+              - securityContext:
+                  readOnlyRootFilesystem: true

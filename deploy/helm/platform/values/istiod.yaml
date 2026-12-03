@@ -1,0 +1,11 @@
+profile: ambient
+meshConfig:
+  accessLogFile: /dev/stdout
+  accessLogEncoding: JSON
+  defaultConfig:
+    tracing: {}
+  # Only registered services are reachable from the mesh by default (egress goes through NetworkPolicy/NAT).
+  outboundTrafficPolicy:
+    mode: ALLOW_ANY
+pilot:
+  autoscaleMin: 2

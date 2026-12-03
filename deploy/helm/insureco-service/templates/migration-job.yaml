@@ -1,0 +1,56 @@
+{{- if .Values.migrations.enabled }}
+# Alembic migrations (expand -> migrate -> contract, see docs/08-production.md).
+# Hook timing: pre-upgrade runs before new pods roll on every upgrade. On the very first install the
+# ExternalSecret (DB credentials) does not exist yet, so the first run is post-install instead;
+# services must therefore start and pass /health before their schema exists (health must not hit the DB).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "svc.fullname" . }}-migrate-{{ .Release.Revision }}
+  labels:
+    {{- include "svc.labels" . | nindent 4 }}
+    app.kubernetes.io/component: migration
+  annotations:
+    helm.sh/hook: post-install,pre-upgrade
+    helm.sh/hook-weight: "-5"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: {{ .Values.migrations.backoffLimit }}
+  activeDeadlineSeconds: {{ .Values.migrations.activeDeadlineSeconds }}
+  ttlSecondsAfterFinished: 3600
+  template:
+    metadata:
+      # Distinct name label so the Service/PDB/Deployment selectors never match migration pods.
+      labels:
+        app.kubernetes.io/name: {{ include "svc.fullname" . }}-migrate
+        app.kubernetes.io/instance: {{ .Release.Name }}
+        app.kubernetes.io/part-of: insureco
+        app.kubernetes.io/component: migration
+    spec:
+      restartPolicy: Never
+      serviceAccountName: {{ include "svc.serviceAccountName" . }}
+      automountServiceAccountToken: false
+      securityContext:
+        {{- include "svc.podSecurityContext" . | nindent 8 }}
+      containers:
+        - name: migrate
+          image: {{ include "svc.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command:
+            {{- toYaml .Values.migrations.command | nindent 12 }}
+          envFrom:
+            {{- include "svc.envFrom" . | nindent 12 }}
+          env:
+            {{- include "svc.env" . | nindent 12 }}
+          securityContext:
+            {{- include "svc.containerSecurityContext" . | nindent 12 }}
+          resources:
+            {{- toYaml .Values.migrations.resources | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+{{- end }}

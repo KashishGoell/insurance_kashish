@@ -1,0 +1,9 @@
+- Premium: the price of the policy for its term.
+- Coverage amount: the most the policy pays for covered losses.
+- Deductible: the part of each claim the customer pays before the insurer pays.
+- Term: how long the policy runs (in months).
+- Underwriting: assessing risk to decide eligibility and price.
+- Quote: a priced offer, valid for 30 days, that can be accepted to create a policy.
+- Claim: a request for payment after an insured incident.
+- Payout: money paid to the customer for an approved claim.
+- Fraud score: an automated 0–100 risk signal on a claim; 50+ is flagged for closer review.

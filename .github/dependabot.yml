@@ -1,0 +1,32 @@
+version: 2
+updates:
+  - package-ecosystem: pip
+    directories:
+      - /services/common
+      - /services/auth_service
+      - /services/policy_service
+      - /services/quote_service
+      - /services/claims_service
+      - /services/payment_service
+      - /services/agent_service
+    schedule: { interval: weekly }
+    groups:
+      python-minor: { update-types: [minor, patch] }
+  - package-ecosystem: npm
+    directory: /frontend
+    schedule: { interval: weekly }
+    groups:
+      npm-minor: { update-types: [minor, patch] }
+  - package-ecosystem: docker
+    directories:
+      - /services/auth_service
+      - /services/policy_service
+      - /services/quote_service
+      - /services/claims_service
+      - /services/payment_service
+      - /services/agent_service
+      - /frontend
+    schedule: { interval: weekly }
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: { interval: weekly }

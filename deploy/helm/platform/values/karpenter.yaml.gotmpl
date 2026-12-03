@@ -1,0 +1,12 @@
+settings:
+  clusterName: {{ .Values.clusterName }}
+  interruptionQueue: {{ .Values.karpenterInterruptionQueue }}
+serviceAccount:
+  name: karpenter            # Pod Identity association: karpenter/karpenter
+controller:
+  resources:
+    requests: { cpu: 500m, memory: 512Mi }
+    limits: { cpu: "1", memory: 1Gi }
+# Karpenter's own pods run on the small managed node group (system), never on nodes it provisions.
+nodeSelector:
+  insureco.io/node-group: system

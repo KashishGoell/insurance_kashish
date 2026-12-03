@@ -1,0 +1,58 @@
+# ADOT collector (operator installed as the `adot` EKS add-on). Service: adot-collector.observability:4317.
+# Traces -> X-Ray, OTLP metrics -> CloudWatch EMF. Prometheus metrics go to AMP via kube-prometheus-stack.
+apiVersion: opentelemetry.io/v1alpha1
+kind: OpenTelemetryCollector
+metadata:
+  name: adot
+  namespace: observability
+spec:
+  mode: deployment
+  replicas: 2
+  serviceAccount: adot-collector       # Pod Identity: X-Ray PutTraceSegments, CloudWatch PutMetricData/Logs
+  config: |
+    receivers:
+      otlp:
+        protocols:
+          grpc: { endpoint: 0.0.0.0:4317 }
+          http: { endpoint: 0.0.0.0:4318 }
+    processors:
+      memory_limiter: { check_interval: 1s, limit_percentage: 80, spike_limit_percentage: 20 }
+      batch: { timeout: 5s }
+      resourcedetection: { detectors: [env, eks, ec2], timeout: 5s }
+      # Defence in depth: drop credentials/payment/identity attributes even if a span leaks them.
+      attributes/redact:
+        actions:
+          - { key: http.request.header.authorization, action: delete }
+          - { key: enduser.id, action: hash }
+          - { pattern: "(?i).*(card|pan|cvc|aadhaar|password).*", action: delete }
+    exporters:
+      awsxray: { region: ap-south-1 }
+      awsemf:
+        region: ap-south-1
+        namespace: InsureCo
+        log_group_name: /insureco/${ENV}/otel-metrics
+    service:
+      pipelines:
+        traces:
+          receivers: [otlp]
+          processors: [memory_limiter, resourcedetection, attributes/redact, batch]
+          exporters: [awsxray]
+        metrics:
+          receivers: [otlp]
+          processors: [memory_limiter, resourcedetection, batch]
+          exporters: [awsemf]
+---
+# Scrape every InsureCo service's /metrics (prometheus-fastapi-instrumentator) on the http port.
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: insureco-services
+  namespace: observability
+spec:
+  namespaceSelector: { matchNames: [insureco] }
+  selector:
+    matchLabels: { app.kubernetes.io/part-of: insureco, app.kubernetes.io/component: backend }
+  podMetricsEndpoints:
+    - port: http
+      path: /metrics
+      interval: 30s

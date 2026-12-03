@@ -1,0 +1,330 @@
+# InsureCo umbrella chart — base values shared by all environments.
+# Environment files (values-dev/-staging/-prod.yaml) override endpoints, sizes and replicas.
+#
+# Call graph encoded below (NetworkPolicy egressTo/ingressFrom + Istio AuthorizationPolicy):
+#   docs/02 edges:  underwriting(quote)->policy,payment · payment->policy · claims->policy,payment
+#                   agent->policy,underwriting,claims,payment
+#   new edges:      claims->document · agent->identity,document,knowledge · bff->read APIs · notification->identity
+#   async only:     every service -> Kafka (MSK); notifications are requested via Kafka, never HTTP
+#   AWS (VPC endpoints, TCP 443): document->S3/Textract/KMS · knowledge->OpenSearch/Bedrock/S3 · agent->Bedrock
+#   Internet 443 via NAT (allow-listed by egress firewall, not here): payment->PSP · notification->SMS/WhatsApp
+#                   · identity->KYC providers · claims->hospital network/TPA pre-auth
+
+global:
+  environment: dev
+  awsRegion: ap-south-1
+  image:
+    registry: ""                 # <shared-account>.dkr.ecr.ap-south-1.amazonaws.com (set by deploy workflow)
+    repositoryPrefix: insureco
+    tag: ""                      # git SHA (set by deploy workflow)
+  vpcCidr: 10.0.0.0/16
+  ports: { postgres: 5432, redis: 6379, kafkaIam: 9098, https: 443 }
+  gateway:
+    name: insureco-gateway
+    namespace: gateway
+    sectionName: https
+    hostnames: []
+  cognito:
+    issuer: ""
+    enforceAtGateway: false      # flip to true (all envs) once Cognito tokens are live — roadmap phase 1
+  otel:
+    endpoint: http://adot-collector.observability:4317
+  secretPrefix: insureco/dev
+  sharedConfigMap: insureco-platform-config
+  secretStore: { name: aws-secrets-manager, kind: ClusterSecretStore }
+  mesh:
+    appNamespace: insureco
+
+# Environment-wide, non-secret settings rendered into ConfigMap `insureco-platform-config`
+# and loaded by every service (env files fill these in from Terraform outputs).
+platformConfig:
+  KAFKA_BOOTSTRAP_SERVERS: ""          # MSK IAM bootstrap (TLS, 9098)
+  KAFKA_SECURITY_PROTOCOL: SASL_SSL
+  KAFKA_SASL_MECHANISM: AWS_MSK_IAM
+  KAFKA_TOPIC_PREFIX: insureco
+  AUDIT_TOPIC: insureco.audit.events.v1
+  REDIS_HOST: ""
+  REDIS_PORT: "6379"
+  REDIS_TLS: "true"
+  COGNITO_ISSUER: ""
+  COGNITO_USER_POOL_ID: ""
+  LOG_FORMAT: json
+  LOG_LEVEL: INFO
+  CORS_ORIGINS: ""
+
+# Default-deny for any pod in the namespace that has no policy of its own.
+namespaceDefaultDeny: true
+
+# In-cluster service URLs (env names kept compatible with the current code: AUTH_URL, QUOTE_URL...).
+x-service-urls: &serviceUrls
+  AUTH_URL: http://identity-service:8000
+  IDENTITY_URL: http://identity-service:8000
+  POLICY_URL: http://policy-service:8000
+  QUOTE_URL: http://underwriting-service:8000
+  UNDERWRITING_URL: http://underwriting-service:8000
+  CLAIMS_URL: http://claims-service:8000
+  PAYMENT_URL: http://payment-service:8000
+  DOCUMENT_URL: http://document-service:8000
+  NOTIFICATION_URL: http://notification-service:8000
+  KNOWLEDGE_URL: http://knowledge-service:8000
+
+x-db-secret: &dbSecret
+  enabled: true
+  refreshInterval: 1h
+
+# ---------------------------------------------------------------- existing services (evolve)
+
+identity-service:
+  enabled: true
+  # Built from services/auth_service until the package is renamed (roadmap phase 1).
+  image: { name: identity-service }
+  config:
+    <<: *serviceUrls
+    AUTH_PROVIDER: cognito
+  externalSecret:
+    <<: *dbSecret
+    data:
+      - { secretKey: DATABASE_URL, remoteKey: db/identity-service, property: url }
+      - { secretKey: COGNITO_M2M_CLIENT_SECRET, remoteKey: cognito/m2m/identity-service, property: client_secret }
+      - { secretKey: KYC_PROVIDER_API_KEY, remoteKey: integrations/kyc, property: api_key }
+  httpRoute:
+    enabled: true
+    protectedPathPrefixes: [/api/identity, /api/auth]
+  networkPolicy:
+    allowGatewayIngress: true
+    ingressFrom: [agent-service, bff-service, notification-service]
+    aws: { postgres: true, kafka: true, redis: true, vpcEndpoints: true }
+    internetEgress443: true              # KYC providers (Aadhaar/PAN verification)
+  authorizationPolicy:
+    allowServiceAccounts: [agent-service, bff-service, notification-service]
+  migrations: { enabled: false }         # enable once the service ships Alembic
+
+policy-service:
+  enabled: true
+  image: { name: policy-service }
+  config:
+    <<: *serviceUrls
+  externalSecret:
+    <<: *dbSecret
+    data:
+      - { secretKey: DATABASE_URL, remoteKey: db/policy-service, property: url }
+      - { secretKey: COGNITO_M2M_CLIENT_SECRET, remoteKey: cognito/m2m/policy-service, property: client_secret }
+  httpRoute:
+    enabled: true
+    protectedPathPrefixes: [/api/policies]
+    publicPathPrefixes: [/api/products]  # public catalogue; admin writes still enforced by the service
+  networkPolicy:
+    allowGatewayIngress: true
+    ingressFrom: [underwriting-service, payment-service, claims-service, agent-service, bff-service]
+    aws: { postgres: true, kafka: true, redis: true, vpcEndpoints: true }
+  authorizationPolicy:
+    allowServiceAccounts: [underwriting-service, payment-service, claims-service, agent-service, bff-service]
+  migrations: { enabled: false }
+
+underwriting-service:
+  enabled: true
+  # Built from services/quote_service until renamed.
+  image: { name: underwriting-service }
+  config:
+    <<: *serviceUrls
+  externalSecret:
+    <<: *dbSecret
+    data:
+      - { secretKey: DATABASE_URL, remoteKey: db/underwriting-service, property: url }
+      - { secretKey: COGNITO_M2M_CLIENT_SECRET, remoteKey: cognito/m2m/underwriting-service, property: client_secret }
+  httpRoute:
+    enabled: true
+    protectedPathPrefixes: [/api/quotes, /api/underwriting]
+  autoscaling: { enabled: true, minReplicas: 2, maxReplicas: 6, targetCPUUtilizationPercentage: 70 }
+  networkPolicy:
+    allowGatewayIngress: true
+    ingressFrom: [agent-service, bff-service]
+    egressTo: [policy-service, payment-service]
+  authorizationPolicy:
+    allowServiceAccounts: [agent-service, bff-service]
+  migrations: { enabled: false }
+
+claims-service:
+  enabled: true
+  image: { name: claims-service }
+  config:
+    <<: *serviceUrls
+  externalSecret:
+    <<: *dbSecret
+    data:
+      - { secretKey: DATABASE_URL, remoteKey: db/claims-service, property: url }
+      - { secretKey: COGNITO_M2M_CLIENT_SECRET, remoteKey: cognito/m2m/claims-service, property: client_secret }
+      - { secretKey: HOSPITAL_NETWORK_API_KEY, remoteKey: integrations/hospital-network, property: api_key }
+  httpRoute:
+    enabled: true
+    protectedPathPrefixes: [/api/claims]
+  networkPolicy:
+    allowGatewayIngress: true
+    ingressFrom: [agent-service, bff-service]
+    egressTo: [policy-service, payment-service, document-service]
+    internetEgress443: true              # hospital network / TPA cashless pre-authorisation
+  authorizationPolicy:
+    allowServiceAccounts: [agent-service, bff-service]
+  migrations: { enabled: false }
+
+payment-service:
+  enabled: true
+  image: { name: payment-service }
+  config:
+    <<: *serviceUrls
+    PAYMENT_PROVIDER: psp              # tokenising PSP only; no PAN ever reaches the service
+  externalSecret:
+    <<: *dbSecret
+    data:
+      - { secretKey: DATABASE_URL, remoteKey: db/payment-service, property: url }
+      - { secretKey: COGNITO_M2M_CLIENT_SECRET, remoteKey: cognito/m2m/payment-service, property: client_secret }
+      - { secretKey: PSP_API_KEY, remoteKey: integrations/psp, property: api_key }
+      - { secretKey: PSP_WEBHOOK_SECRET, remoteKey: integrations/psp, property: webhook_secret }
+  httpRoute:
+    enabled: true
+    protectedPathPrefixes: [/api/billing]
+    publicPathPrefixes: [/api/billing/webhooks]   # PSP callbacks, HMAC-verified by the service
+  networkPolicy:
+    allowGatewayIngress: true
+    ingressFrom: [underwriting-service, claims-service, agent-service, bff-service]
+    egressTo: [policy-service]
+    internetEgress443: true              # PSP (UPI / cards / net-banking / e-mandates)
+  authorizationPolicy:
+    allowServiceAccounts: [underwriting-service, claims-service, agent-service, bff-service]
+  migrations: { enabled: false }
+
+agent-service:
+  enabled: true
+  image: { name: agent-service }
+  config:
+    <<: *serviceUrls
+    AGENT_PROVIDER: bedrock
+    AGENT_MODE: auto
+    AGENT_MODEL: anthropic.claude-opus-5-5
+    AGENT_SMALL_MODEL: anthropic.claude-haiku-5-5
+    AGENT_EFFORT: medium
+    # Bedrock has no server-side `fallbacks`; the harness registers the SDK's client-side refusal fallback.
+    AGENT_REFUSAL_FALLBACK: client-middleware
+  externalSecret:
+    <<: *dbSecret
+    data:
+      - { secretKey: DATABASE_URL, remoteKey: db/agent-service, property: url }
+  httpRoute:
+    enabled: true
+    protectedPathPrefixes: [/api/agent]
+    timeout: 300s                        # multi-step tool loops
+  resources:
+    requests: { cpu: 250m, memory: 384Mi }
+    limits: { cpu: "2", memory: 1Gi }
+  autoscaling: { enabled: true, minReplicas: 2, maxReplicas: 10, targetCPUUtilizationPercentage: 70 }
+  terminationGracePeriodSeconds: 120     # let in-flight agent runs finish
+  networkPolicy:
+    allowGatewayIngress: true
+    egressTo: [identity-service, policy-service, underwriting-service, claims-service, payment-service, document-service, knowledge-service]
+    aws: { postgres: true, kafka: true, redis: true, vpcEndpoints: true }   # Bedrock via VPC endpoint
+  authorizationPolicy:
+    allowServiceAccounts: []
+  migrations: { enabled: false }
+
+# ---------------------------------------------------------------- new services (enable when their images exist)
+
+document-service:
+  enabled: false
+  image: { name: document-service }
+  config:
+    <<: *serviceUrls
+    OCR_PROVIDER: textract
+    MALWARE_SCAN: guardduty-s3
+  externalSecret:
+    <<: *dbSecret
+    data:
+      - { secretKey: DATABASE_URL, remoteKey: db/document-service, property: url }
+  httpRoute:
+    enabled: true
+    protectedPathPrefixes: [/api/documents]
+  networkPolicy:
+    allowGatewayIngress: true
+    ingressFrom: [claims-service, agent-service, bff-service]
+    aws: { postgres: true, kafka: true, redis: false, vpcEndpoints: true }   # S3, Textract, KMS
+  authorizationPolicy:
+    allowServiceAccounts: [claims-service, agent-service, bff-service]
+  migrations: { enabled: true }
+
+notification-service:
+  enabled: false
+  image: { name: notification-service }
+  config:
+    <<: *serviceUrls
+    EMAIL_PROVIDER: ses
+    SMS_PROVIDER: sns
+    NOTIFICATION_TOPICS: insureco.notification.requests.v1,insureco.policy.events.v1,insureco.claim.events.v1,insureco.payment.events.v1
+  externalSecret:
+    <<: *dbSecret
+    data:
+      - { secretKey: DATABASE_URL, remoteKey: db/notification-service, property: url }
+      - { secretKey: WHATSAPP_API_TOKEN, remoteKey: integrations/whatsapp, property: api_token }
+  httpRoute:
+    enabled: true
+    protectedPathPrefixes: [/api/notifications]   # in-app inbox + preferences
+  keda:
+    enabled: true
+    minReplicaCount: 2
+    maxReplicaCount: 8
+    kafka:
+      consumerGroup: notification-service
+      topic: insureco.notification.requests.v1
+      lagThreshold: "100"
+  networkPolicy:
+    allowGatewayIngress: true
+    ingressFrom: [bff-service]
+    egressTo: [identity-service]
+    aws: { postgres: true, kafka: true, redis: false, vpcEndpoints: true }   # SES, SNS
+    internetEgress443: true              # WhatsApp / SMS aggregator
+  authorizationPolicy:
+    allowServiceAccounts: [bff-service]
+  migrations: { enabled: true }
+
+knowledge-service:
+  enabled: false
+  image: { name: knowledge-service }
+  config:
+    <<: *serviceUrls
+    EMBEDDING_MODEL: amazon.titan-embed-text-v2:0
+    EMBEDDING_DIMENSIONS: "1024"
+    RERANK_MODEL: anthropic.claude-haiku-5-5
+    OPENSEARCH_INDEX_ALIAS: kb-chunks
+  externalSecret:
+    <<: *dbSecret
+    data:
+      - { secretKey: DATABASE_URL, remoteKey: db/knowledge-service, property: url }
+  httpRoute:
+    enabled: true
+    protectedPathPrefixes: [/api/knowledge]
+  resources:
+    requests: { cpu: 250m, memory: 512Mi }
+    limits: { cpu: "2", memory: 2Gi }
+  autoscaling: { enabled: true, minReplicas: 2, maxReplicas: 6, targetCPUUtilizationPercentage: 70 }
+  networkPolicy:
+    allowGatewayIngress: true
+    ingressFrom: [agent-service]
+    aws: { postgres: true, kafka: true, redis: true, vpcEndpoints: true }    # OpenSearch, Bedrock, S3
+  authorizationPolicy:
+    allowServiceAccounts: [agent-service]
+  migrations: { enabled: true }
+
+bff-service:
+  enabled: false
+  image: { name: bff-service }
+  config:
+    <<: *serviceUrls
+  externalSecret: { enabled: false }
+  httpRoute:
+    enabled: true
+    protectedPathPrefixes: [/api/bff]
+  networkPolicy:
+    allowGatewayIngress: true
+    egressTo: [identity-service, policy-service, underwriting-service, claims-service, payment-service, document-service, notification-service]
+    aws: { postgres: false, kafka: false, redis: true, vpcEndpoints: false }
+  authorizationPolicy:
+    allowServiceAccounts: []
+  migrations: { enabled: false }

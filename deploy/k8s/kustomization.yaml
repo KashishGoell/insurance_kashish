@@ -1,0 +1,28 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: insurance
+
+resources:
+  - namespace.yaml
+  - config.yaml
+  - services.yaml
+  - gateway.yaml
+  - hpa.yaml
+  - networkpolicy.yaml
+
+configMapGenerator:
+  - name: gateway-nginx
+    files: [nginx.conf=gateway-nginx.conf]
+
+labels:
+  - pairs: { app.kubernetes.io/part-of: insurance }
+
+# deploy.yml replaces REGISTRY and TAG at deploy time.
+images:
+  - { name: insurance-auth-service, newName: REGISTRY/insurance-auth-service, newTag: TAG }
+  - { name: insurance-policy-service, newName: REGISTRY/insurance-policy-service, newTag: TAG }
+  - { name: insurance-quote-service, newName: REGISTRY/insurance-quote-service, newTag: TAG }
+  - { name: insurance-claims-service, newName: REGISTRY/insurance-claims-service, newTag: TAG }
+  - { name: insurance-payment-service, newName: REGISTRY/insurance-payment-service, newTag: TAG }
+  - { name: insurance-agent-service, newName: REGISTRY/insurance-agent-service, newTag: TAG }
+  - { name: insurance-frontend, newName: REGISTRY/insurance-frontend, newTag: TAG }

@@ -1,0 +1,117 @@
+# Cluster add-ons for the InsureCo EKS clusters (docs/aws/00-decisions.md D10-D19).
+# Usage:  helmfile -e <dev|staging|prod> apply      (then: kubectl apply -k manifests/overlays/<env> — see README)
+#
+# VERSIONS: the pins below are a known-good baseline. Before the first install, bump each to the latest
+# patch of a release that supports the cluster's Kubernetes version, and record it here. Entries marked
+# PIN-AT-INSTALL were deliberately left unpinned in this repo.
+#
+# Managed as EKS add-ons by Terraform instead of Helm: vpc-cni (with enableNetworkPolicy=true),
+# coredns, kube-proxy, eks-pod-identity-agent, aws-ebs-csi-driver, adot (ADOT operator), amazon-cloudwatch-observability (optional).
+
+environments:
+  dev: { values: [values/env-dev.yaml] }
+  staging: { values: [values/env-staging.yaml] }
+  prod: { values: [values/env-prod.yaml] }
+---
+repositories:
+  - { name: eks, url: https://aws.github.io/eks-charts }
+  - { name: istio, url: https://istio-release.storage.googleapis.com/charts }
+  - { name: external-secrets, url: https://charts.external-secrets.io }
+  - { name: kyverno, url: https://kyverno.github.io/kyverno }
+  - { name: kedacore, url: https://kedacore.github.io/charts }
+  - { name: jetstack, url: https://charts.jetstack.io }
+  - { name: awspca, url: https://cert-manager.github.io/aws-privateca-issuer }
+  - { name: prometheus-community, url: https://prometheus-community.github.io/helm-charts }
+  - { name: karpenter, url: public.ecr.aws/karpenter, oci: true }
+  - { name: envoy-gateway, url: docker.io/envoyproxy, oci: true }
+
+helmDefaults:
+  atomic: true
+  wait: true
+  timeout: 600
+  createNamespace: true
+
+releases:
+  # ---- nodes & load balancing
+  - name: karpenter
+    namespace: karpenter
+    chart: karpenter/karpenter
+    version: 1.1.0
+    values: [values/karpenter.yaml.gotmpl]
+
+  - name: aws-load-balancer-controller
+    namespace: kube-system
+    chart: eks/aws-load-balancer-controller
+    version: 1.10.0
+    values: [values/aws-load-balancer-controller.yaml.gotmpl]
+
+  # ---- service mesh (Istio ambient: base -> istiod -> cni -> ztunnel)
+  - name: istio-base
+    namespace: istio-system
+    chart: istio/base
+    version: 1.24.0
+  - name: istiod
+    namespace: istio-system
+    chart: istio/istiod
+    version: 1.24.0
+    needs: [istio-system/istio-base]
+    values: [values/istiod.yaml]
+  - name: istio-cni
+    namespace: istio-system
+    chart: istio/cni
+    version: 1.24.0
+    needs: [istio-system/istiod]
+    values: [{ profile: ambient }]
+  - name: ztunnel
+    namespace: istio-system
+    chart: istio/ztunnel
+    version: 1.24.0
+    needs: [istio-system/istio-cni]
+
+  # ---- certificates (internal TLS for ALB -> Envoy re-encryption, from AWS Private CA)
+  - name: cert-manager
+    namespace: cert-manager
+    chart: jetstack/cert-manager
+    version: v1.16.1
+    values: [{ crds: { enabled: true } }]
+  - name: aws-privateca-issuer
+    namespace: cert-manager
+    chart: awspca/aws-privateca-issuer
+    # PIN-AT-INSTALL
+    needs: [cert-manager/cert-manager]
+
+  # ---- in-cluster API gateway (Gateway API + Envoy)
+  - name: envoy-gateway
+    namespace: envoy-gateway-system
+    chart: envoy-gateway/gateway-helm
+    version: v1.2.0
+    values: [values/envoy-gateway.yaml.gotmpl]
+
+  # ---- secrets, policy, autoscaling
+  - name: external-secrets
+    namespace: external-secrets
+    chart: external-secrets/external-secrets
+    version: 0.10.0
+    values: [{ installCRDs: true, serviceAccount: { name: external-secrets } }]
+  - name: kyverno
+    namespace: kyverno
+    chart: kyverno/kyverno
+    version: 3.3.0
+    values: [values/kyverno.yaml]
+  - name: keda
+    namespace: keda
+    chart: kedacore/keda
+    version: 2.16.0
+    values: [{ podIdentity: { aws: { irsa: { enabled: false } } }, serviceAccount: { operator: { name: keda-operator } } }]
+
+  # ---- observability (ADOT collector itself is a CR in manifests/; operator is an EKS add-on)
+  - name: kube-prometheus-stack
+    namespace: observability
+    chart: prometheus-community/kube-prometheus-stack
+    # PIN-AT-INSTALL
+    values: [values/kube-prometheus-stack.yaml.gotmpl]
+  - name: aws-for-fluent-bit
+    namespace: observability
+    chart: eks/aws-for-fluent-bit
+    # PIN-AT-INSTALL
+    values: [values/aws-for-fluent-bit.yaml.gotmpl]

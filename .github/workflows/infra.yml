@@ -1,0 +1,149 @@
+name: infra
+
+# Terraform for infra/terraform/envs/<env>.
+#   PR:          fmt + validate + Checkov + Snyk IaC, and a read-only plan per env posted as a PR comment.
+#   push main:   dev plan -> apply, then staging plan -> apply (approval), then prod plan -> apply (approval).
+# Approvals come from GitHub environments `infra-staging` / `infra-prod` (required reviewers).
+#
+# Repository variables (OIDC roles in each env account):
+#   TF_PLAN_ROLE_ARN_DEV / _STAGING / _PROD    read-only + state read (used on PRs and for plans)
+#   TF_APPLY_ROLE_ARN_DEV / _STAGING / _PROD   apply role, trust restricted to environment infra-<env>
+
+on:
+  pull_request:
+    paths: ["infra/terraform/**", ".github/workflows/infra.yml", ".github/workflows/terraform-env.yml"]
+  push:
+    branches: [main]
+    paths: ["infra/terraform/**", ".github/workflows/infra.yml", ".github/workflows/terraform-env.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: infra-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  TF_VERSION: "1.10.5"
+
+jobs:
+  static:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    env:
+      SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with: { terraform_version: "${{ env.TF_VERSION }}" }
+      - name: terraform fmt
+        run: terraform fmt -check -recursive -diff infra/terraform
+      - name: terraform validate (every env, no backend)
+        run: |
+          for d in infra/terraform/envs/*/; do
+            echo "::group::validate $d"
+            terraform -chdir="$d" init -backend=false -input=false
+            terraform -chdir="$d" validate
+            echo "::endgroup::"
+          done
+      - name: Checkov
+        uses: bridgecrewio/checkov-action@v12
+        with:
+          directory: infra/terraform
+          framework: terraform
+          output_format: cli,sarif
+          output_file_path: console,checkov.sarif
+          soft_fail: false
+          download_external_modules: true
+      - uses: snyk/actions/setup@master
+        if: env.SNYK_TOKEN != ''
+      - name: Snyk IaC
+        if: env.SNYK_TOKEN != ''
+        run: snyk iac test infra/terraform --severity-threshold=high --sarif-file-output=snyk-iac-tf.sarif
+      - name: Upload SARIF
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with: { sarif_file: ".", category: iac }
+
+  pr-plan:
+    if: github.event_name == 'pull_request'
+    needs: static
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: write
+    strategy:
+      fail-fast: false
+      matrix:
+        env: [dev, staging, prod]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with: { terraform_version: "${{ env.TF_VERSION }}", terraform_wrapper: false }
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars[format('TF_PLAN_ROLE_ARN_{0}', matrix.env == 'dev' && 'DEV' || matrix.env == 'staging' && 'STAGING' || 'PROD')] }}
+          aws-region: ap-south-1
+      - name: Plan
+        id: plan
+        working-directory: infra/terraform/envs/${{ matrix.env }}
+        run: |
+          terraform init -input=false -lock=false
+          set +e
+          terraform plan -input=false -lock=false -no-color -detailed-exitcode -out=tfplan > plan.txt 2>&1
+          code=$?
+          set -e
+          echo "exitcode=$code" >> "$GITHUB_OUTPUT"
+          [ $code -eq 1 ] && { cat plan.txt; exit 1; }
+          terraform show -no-color tfplan | tail -c 60000 > summary.txt
+      - name: Comment plan on PR
+        uses: actions/github-script@v7
+        env:
+          ENV_NAME: ${{ matrix.env }}
+          EXIT: ${{ steps.plan.outputs.exitcode }}
+        with:
+          script: |
+            const fs = require('fs');
+            const body = fs.readFileSync(`infra/terraform/envs/${process.env.ENV_NAME}/summary.txt`, 'utf8');
+            const status = process.env.EXIT === '2' ? 'changes' : 'no changes';
+            const marker = `<!-- tf-plan-${process.env.ENV_NAME} -->`;
+            const text = `${marker}\n### Terraform plan — \`${process.env.ENV_NAME}\` (${status})\n\n<details><summary>Show plan</summary>\n\n\`\`\`\n${body}\n\`\`\`\n</details>`;
+            const { data: comments } = await github.rest.issues.listComments({ ...context.repo, issue_number: context.issue.number });
+            const prev = comments.find(c => c.body.startsWith(marker));
+            if (prev) await github.rest.issues.updateComment({ ...context.repo, comment_id: prev.id, body: text });
+            else await github.rest.issues.createComment({ ...context.repo, issue_number: context.issue.number, body: text });
+
+  dev:
+    if: github.event_name != 'pull_request'
+    needs: static
+    permissions: { contents: read, id-token: write }
+    uses: ./.github/workflows/terraform-env.yml
+    with:
+      environment: dev
+      plan_role_var: TF_PLAN_ROLE_ARN_DEV
+      apply_role_var: TF_APPLY_ROLE_ARN_DEV
+      tf_version: "1.10.5"
+
+  staging:
+    needs: dev
+    permissions: { contents: read, id-token: write }
+    uses: ./.github/workflows/terraform-env.yml
+    with:
+      environment: staging
+      plan_role_var: TF_PLAN_ROLE_ARN_STAGING
+      apply_role_var: TF_APPLY_ROLE_ARN_STAGING
+      tf_version: "1.10.5"
+
+  prod:
+    needs: staging
+    permissions: { contents: read, id-token: write }
+    uses: ./.github/workflows/terraform-env.yml
+    with:
+      environment: prod
+      plan_role_var: TF_PLAN_ROLE_ARN_PROD
+      apply_role_var: TF_APPLY_ROLE_ARN_PROD
+      tf_version: "1.10.5"

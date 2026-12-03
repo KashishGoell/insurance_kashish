@@ -1,0 +1,14 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Values.global.sharedConfigMap }}
+  labels:
+    app.kubernetes.io/part-of: insureco
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    insureco.io/environment: {{ .Values.global.environment }}
+data:
+  ENVIRONMENT: {{ .Values.global.environment | quote }}
+  AWS_REGION: {{ .Values.global.awsRegion | quote }}
+  {{- range $k, $v := .Values.platformConfig }}
+  {{ $k }}: {{ $v | toString | quote }}
+  {{- end }}

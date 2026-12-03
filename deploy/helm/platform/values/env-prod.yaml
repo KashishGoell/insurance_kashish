@@ -1,0 +1,11 @@
+# prod cluster facts — fill from `terraform output` in infra/terraform/envs/prod (placeholders are not real IDs).
+environment: prod
+region: ap-south-1
+clusterName: insureco-prod
+vpcId: vpc-REPLACE
+vpcCidr: 10.40.0.0/16
+karpenterNodeRole: insureco-prod-karpenter-node          # TF: karpenter_node_role_name
+karpenterInterruptionQueue: insureco-prod-karpenter       # TF: karpenter_interruption_queue_name
+ampRemoteWriteUrl: https://aps-workspaces.ap-south-1.amazonaws.com/workspaces/ws-REPLACE/api/v1/remote_write
+rateLimitRedisUrl: clustercfg.insureco-prod.example.aps1.cache.amazonaws.com:6379
+logGroupPrefix: /insureco/prod

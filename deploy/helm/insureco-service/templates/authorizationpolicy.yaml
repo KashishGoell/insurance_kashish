@@ -1,0 +1,48 @@
+{{- if .Values.authorizationPolicy.enabled }}
+{{- $ap := .Values.authorizationPolicy }}
+{{- $ns := .Values.global.mesh.appNamespace }}
+# Istio ambient: enforced by ztunnel at L4 on the caller's SPIFFE identity (namespace/service account).
+# Any ALLOW policy makes everything else denied, including plaintext (non-mesh) clients.
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: {{ include "svc.fullname" . }}
+  labels:
+    {{- include "svc.labels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "svc.selectorLabels" . | nindent 6 }}
+  action: ALLOW
+  rules:
+    {{- if $ap.allowGateway }}
+    # Envoy Gateway proxies (service account names are generated, so match the namespace).
+    - from:
+        - source:
+            namespaces: [{{ .Values.global.gateway.namespace | quote }}]
+      to:
+        - operation:
+            ports: [{{ .Values.containerPort | quote }}]
+    {{- end }}
+    {{- if or $ap.allowServiceAccounts $ap.extraPrincipals }}
+    - from:
+        - source:
+            principals:
+              {{- range $ap.allowServiceAccounts }}
+              - {{ include "svc.principal" (dict "ns" $ns "sa" .) | quote }}
+              {{- end }}
+              {{- range $ap.extraPrincipals }}
+              - {{ . | quote }}
+              {{- end }}
+      to:
+        - operation:
+            ports: [{{ .Values.containerPort | quote }}]
+    {{- end }}
+    # Prometheus (ambient-enrolled) scraping /metrics.
+    - from:
+        - source:
+            namespaces: ["observability"]
+      to:
+        - operation:
+            ports: [{{ .Values.containerPort | quote }}]
+{{- end }}

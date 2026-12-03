@@ -1,0 +1,84 @@
+name: insurance
+
+x-service: &service
+  restart: unless-stopped
+  environment: &service-env
+    JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in .env}
+    CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:8080}
+    AUTH_URL: http://auth-service:8000
+    POLICY_URL: http://policy-service:8000
+    QUOTE_URL: http://quote-service:8000
+    CLAIMS_URL: http://claims-service:8000
+    PAYMENT_URL: http://payment-service:8000
+
+services:
+  auth-service:
+    <<: *service
+    build: { context: ./services, dockerfile: auth_service/Dockerfile }
+    image: insurance-auth-service:latest
+    environment:
+      <<: *service-env
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-admin@insure.local}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-Admin123!}
+    volumes: [auth-data:/data]
+
+  policy-service:
+    <<: *service
+    build: { context: ./services, dockerfile: policy_service/Dockerfile }
+    image: insurance-policy-service:latest
+    volumes: [policy-data:/data]
+
+  quote-service:
+    <<: *service
+    build: { context: ./services, dockerfile: quote_service/Dockerfile }
+    image: insurance-quote-service:latest
+    volumes: [quote-data:/data]
+    depends_on: [policy-service, payment-service]
+
+  claims-service:
+    <<: *service
+    build: { context: ./services, dockerfile: claims_service/Dockerfile }
+    image: insurance-claims-service:latest
+    volumes: [claims-data:/data]
+    depends_on: [policy-service, payment-service]
+
+  payment-service:
+    <<: *service
+    build: { context: ./services, dockerfile: payment_service/Dockerfile }
+    image: insurance-payment-service:latest
+    volumes: [payment-data:/data]
+    depends_on: [policy-service]
+
+  agent-service:
+    <<: *service
+    build: { context: ./services, dockerfile: agent_service/Dockerfile }
+    image: insurance-agent-service:latest
+    environment:
+      <<: *service-env
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      AGENT_MODE: ${AGENT_MODE:-auto}
+      AGENT_MODEL: ${AGENT_MODEL:-claude-opus-5-5}
+      AGENT_EFFORT: ${AGENT_EFFORT:-medium}
+    volumes: [agent-data:/data]
+    depends_on: [policy-service, quote-service, claims-service, payment-service]
+
+  frontend:
+    build: { context: ./frontend }
+    image: insurance-frontend:latest
+    restart: unless-stopped
+
+  gateway:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    ports: ["8080:8080"]
+    volumes:
+      - ./gateway/nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on: [auth-service, policy-service, quote-service, claims-service, payment-service, agent-service, frontend]
+
+volumes:
+  auth-data:
+  policy-data:
+  quote-data:
+  claims-data:
+  payment-data:
+  agent-data:

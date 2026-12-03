@@ -1,0 +1,31 @@
+# Namespaces (docs/aws/00-decisions.md). Ambient-enrolled namespaces get mTLS + identity from ztunnel.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: insureco
+  labels:
+    istio.io/dataplane-mode: ambient
+    insureco.io/gateway-access: "true"          # may attach HTTPRoutes to the shared Gateway
+    pod-security.kubernetes.io/enforce: restricted
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: insureco-jobs
+  labels:
+    istio.io/dataplane-mode: ambient
+    pod-security.kubernetes.io/enforce: restricted
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: gateway
+  labels:
+    istio.io/dataplane-mode: ambient            # Envoy proxies get a mesh identity (allowed by service AuthorizationPolicies)
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: observability
+  labels:
+    istio.io/dataplane-mode: ambient            # Prometheus scrapes over mTLS; ADOT receives OTLP
