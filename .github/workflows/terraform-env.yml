@@ -24,7 +24,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: hashicorp/setup-terraform@v3
         with: { terraform_version: "${{ inputs.tf_version }}", terraform_wrapper: false }
-      - uses: aws-actions/configure-aws-credentials@v4
+      - uses: aws-actions/configure-aws-credentials@v5
         with:
           role-to-assume: ${{ vars[inputs.plan_role_var] }}
           aws-region: ap-south-1
@@ -60,7 +60,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: hashicorp/setup-terraform@v3
         with: { terraform_version: "${{ inputs.tf_version }}", terraform_wrapper: false }
-      - uses: aws-actions/configure-aws-credentials@v4
+      - uses: aws-actions/configure-aws-credentials@v5
         with:
           role-to-assume: ${{ vars[inputs.apply_role_var] }}
           aws-region: ap-south-1
