@@ -1,5 +1,5 @@
 # Static frontend image. The API gateway proxies /api/* to the services separately.
-FROM node:22-alpine AS build
+FROM node:25-alpine AS build
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --no-audit --no-fund
