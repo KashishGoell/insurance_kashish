@@ -28,7 +28,7 @@ jobs:
       TAG: ${{ inputs.sha || github.sha }}
     steps:
       - uses: actions/checkout@v4
-      - uses: azure/setup-kubectl@v4
+      - uses: azure/setup-kubectl@v5
       - name: Kubeconfig
         run: |
           mkdir -p ~/.kube
