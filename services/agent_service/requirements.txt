@@ -1,2 +1,2 @@
 # Shared runtime deps come from ../common (insurance-common).
-anthropic>=2.0
+anthropic>=2.14.0
