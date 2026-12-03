@@ -76,7 +76,7 @@ jobs:
 
       - name: Build (amd64, local) for scanning
         if: steps.exists.outputs.found == 'false'
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: services
           file: ${{ matrix.dockerfile }}
@@ -99,7 +99,7 @@ jobs:
       - name: Build and push (arm64 + amd64)
         if: steps.exists.outputs.found == 'false'
         id: push
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: services
           file: ${{ matrix.dockerfile }}
